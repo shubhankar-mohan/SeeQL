@@ -159,18 +159,25 @@ production_db:
 ### Symptom: `data/mysql_monitor.db` keeps growing past 5 GB
 
 **Retention not running:** check `logs/dba_agent.log` for the daily
-retention job. It should log "Retention cleanup completed" once per
+retention job. It should log "Retention cleanup complete" once per
 day.
 
-**Auto-shrink disabled:** verify `monitoring_db.max_size_mb` is set.
-When the DB exceeds it, the retention job temporarily tightens
-retention on the highest-volume tables until size is under the limit.
+**The file doesn't shrink after cleanup:** expected. Retention deletes
+in committed batches (`retention.batch_rows`, default 10,000) and never
+runs `VACUUM`, so freed pages go to SQLite's freelist and new rows reuse
+them. The file stops growing rather than getting smaller.
 
-**Manual cleanup:**
+**Auto-shrink:** `monitoring_db.max_size_mb` (default 5000) caps the
+*live* data, meaning the file size minus freelist pages. When live data
+exceeds it, the retention job halves the retention period until it fits,
+so set it above what `retention.days` of history needs on your server.
+
+**Getting disk space back:** stop SeeQL, make sure there is free space at
+least the size of the DB, then run:
 
 ```sql
 sqlite3 data/mysql_monitor.db
-DELETE FROM processlist_snapshots WHERE snapshot_time < '2026-04-01';
+PRAGMA temp_store = FILE;
 VACUUM;
 ```
 
