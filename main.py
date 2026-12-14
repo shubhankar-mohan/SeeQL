@@ -558,18 +558,14 @@ def cmd_api(with_scheduler: bool = True):
 
     scheduler = None
     if with_scheduler:
-        from scheduler.runner import create_scheduler, _run_fast, _run_medium, _run_slow
+        from scheduler.runner import create_scheduler, run_startup_tasks
         import scheduler.runner as runner_module
 
         scheduler = create_scheduler()
         runner_module._scheduler_instance = scheduler
 
         logger = logging.getLogger(__name__)
-        logger.info("Running initial collection...")
-        _run_fast()
-        _run_medium()
-        _run_slow()
-        logger.info("Initial collection complete.")
+        run_startup_tasks()
 
         scheduler.start()
         logger.info("Scheduler started alongside API server.")
