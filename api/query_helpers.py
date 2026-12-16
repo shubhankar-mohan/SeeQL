@@ -69,6 +69,14 @@ def parse_time_range(
     return start.isoformat(), now.isoformat()
 
 
+# Window filters over the snapshot tables follow two rules, so that cost depends
+# on the window and not on how much history exists:
+#   * compare the raw column to strftime('%Y-%m-%dT%H:%M:%f', 'now', ...), the
+#     stored format; wrapping the column in a function hides it from the index
+#   * write GROUP BY +digest; with a plain GROUP BY digest, SQLite walks the
+#     whole (digest, snapshot_time) index to avoid a sort, ignoring the window
+
+
 def query_rows(sql: str, params: tuple = ()) -> list[dict]:
     """Execute a read query and return list of dicts."""
     conn = _get_reader()
@@ -83,6 +91,13 @@ def query_single(sql: str, params: tuple = ()) -> dict | None:
     cursor = conn.execute(sql, params)
     row = cursor.fetchone()
     return dict(row) if row else None
+
+
+def has_query_data() -> bool:
+    """True once any query snapshot exists. EXISTS stops at the first row;
+    COUNT(*) would read the whole index (9 s on a multi-million-row table)."""
+    row = query_single("SELECT EXISTS(SELECT 1 FROM query_digest_snapshots) AS has_data")
+    return bool(row and row["has_data"])
 
 
 def resolve_server_id(server: str | None) -> str:

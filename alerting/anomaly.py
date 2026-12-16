@@ -98,8 +98,9 @@ class AnomalyResult:
 # Baseline computation queries
 # ---------------------------------------------------------------------------
 
-# Helper: normalize ISO timestamps with 'T' separator for SQLite datetime()
-# All baseline queries use _TS() macro to handle both '2026-03-08T13:29:14' and '2026-03-08 13:29:14'
+# For strftime('%w'/'%H') only. Never wrap a column like this in a range filter:
+# it hides the column from the time index. Compare the raw column against
+# strftime('%Y-%m-%dT%H:%M:%f', 'now', ...), the format timestamps are stored in.
 _TS = "REPLACE({time_col}, 'T', ' ')"
 
 # Excludes samples that fall inside a recorded incident window on the same
@@ -119,8 +120,8 @@ _EXCLUDE_INCIDENTS = """
       AND NOT EXISTS (
           SELECT 1 FROM incident_windows iw
           WHERE iw.server_id = {table}.server_id
-            AND datetime(""" + _TS + """)
-                BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
+            AND {time_col}
+                BETWEEN iw.start_time AND iw.end_time
       )
 """
 
@@ -149,8 +150,8 @@ SELECT AVG(val) as mean,
 FROM (
     SELECT {value_col} as val
     FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-28 days')
-      AND datetime(""" + _TS + """) < datetime('now', '-10 minutes')
+    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
+      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
       AND strftime('%w', """ + _TS + """) = strftime('%w', 'now')
       AND strftime('%H', """ + _TS + """) IN ({hour_band})
       {extra_where}""" + _EXCLUDE_INCIDENTS + """
@@ -158,8 +159,8 @@ FROM (
 CROSS JOIN (
     SELECT AVG({value_col}) as avg_val
     FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-28 days')
-      AND datetime(""" + _TS + """) < datetime('now', '-10 minutes')
+    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
+      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
       AND strftime('%w', """ + _TS + """) = strftime('%w', 'now')
       AND strftime('%H', """ + _TS + """) IN ({hour_band})
       {extra_where}""" + _EXCLUDE_INCIDENTS + """
@@ -176,21 +177,20 @@ SELECT AVG(val) as mean,
 FROM (
     SELECT {value_col} as val
     FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-24 hours')
-      AND datetime(""" + _TS + """) < datetime('now', '-30 minutes')
+    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
+      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 minutes')
       {extra_where}""" + _EXCLUDE_INCIDENTS + """
 ) sub
 CROSS JOIN (
     SELECT AVG({value_col}) as avg_val
     FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-24 hours')
-      AND datetime(""" + _TS + """) < datetime('now', '-30 minutes')
+    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
+      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 minutes')
       {extra_where}""" + _EXCLUDE_INCIDENTS + """
 ) avg_sub
 """
 
 # Fallback: all available data excluding last 10 minutes (for bootstrapping)
-# Uses REPLACE to normalize ISO 'T' separator to space for datetime() comparison
 _BASELINE_ALL = """
 SELECT AVG(val) as mean,
        CASE WHEN COUNT(*) > 1
@@ -200,13 +200,13 @@ SELECT AVG(val) as mean,
 FROM (
     SELECT {value_col} as val
     FROM {table}
-    WHERE datetime(REPLACE({time_col}, 'T', ' ')) < datetime('now', '-10 minutes')
+    WHERE {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
       {extra_where}
 ) sub
 CROSS JOIN (
     SELECT AVG({value_col}) as avg_val
     FROM {table}
-    WHERE datetime(REPLACE({time_col}, 'T', ' ')) < datetime('now', '-10 minutes')
+    WHERE {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
       {extra_where}
 ) avg_sub
 """
@@ -321,7 +321,7 @@ METRIC_CONFIGS = {
         "extra_where": "AND server_id = ?",
         "current_query": """
             SELECT COUNT(*) as val FROM lock_wait_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-5 minutes')
+            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-5 minutes')
               AND server_id = ?
         """,
         # P1c-2: baseline_type=="custom" bypasses the _BASELINE_* templates
@@ -346,14 +346,14 @@ METRIC_CONFIGS = {
             FROM (
                 SELECT COUNT(*) as val
                 FROM lock_wait_snapshots
-                WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
-                  AND datetime(REPLACE(snapshot_time,'T',' ')) < datetime('now', '-30 minutes')
+                WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
+                  AND snapshot_time < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 minutes')
                   AND server_id = ?
                   AND NOT EXISTS (
                       SELECT 1 FROM incident_windows iw
                       WHERE iw.server_id = lock_wait_snapshots.server_id
-                        AND datetime(REPLACE(lock_wait_snapshots.snapshot_time,'T',' '))
-                            BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
+                        AND lock_wait_snapshots.snapshot_time
+                            BETWEEN iw.start_time AND iw.end_time
                   )
                 GROUP BY strftime('%Y-%m-%d %H', snapshot_time)
             ) sub
@@ -361,14 +361,14 @@ METRIC_CONFIGS = {
                 SELECT AVG(val) as avg_val FROM (
                     SELECT COUNT(*) as val
                     FROM lock_wait_snapshots
-                    WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
-                      AND datetime(REPLACE(snapshot_time,'T',' ')) < datetime('now', '-30 minutes')
+                    WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
+                      AND snapshot_time < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 minutes')
                       AND server_id = ?
                       AND NOT EXISTS (
                           SELECT 1 FROM incident_windows iw
                           WHERE iw.server_id = lock_wait_snapshots.server_id
-                            AND datetime(REPLACE(lock_wait_snapshots.snapshot_time,'T',' '))
-                                BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
+                            AND lock_wait_snapshots.snapshot_time
+                                BETWEEN iw.start_time AND iw.end_time
                       )
                     GROUP BY strftime('%Y-%m-%d %H', snapshot_time)
                 )
@@ -427,13 +427,13 @@ METRIC_CONFIGS = {
                   AND requests.variable_name = 'Innodb_buffer_pool_read_requests'
                   AND reads.server_id = ?
                   AND requests.raw_value > 0
-                  AND datetime(REPLACE(reads.snapshot_time,'T',' ')) >= datetime('now', '-24 hours')
-                  AND datetime(REPLACE(reads.snapshot_time,'T',' ')) < datetime('now', '-30 minutes')
+                  AND reads.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
+                  AND reads.snapshot_time < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 minutes')
                   AND NOT EXISTS (
                       SELECT 1 FROM incident_windows iw
                       WHERE iw.server_id = reads.server_id
-                        AND datetime(REPLACE(reads.snapshot_time,'T',' '))
-                            BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
+                        AND reads.snapshot_time
+                            BETWEEN iw.start_time AND iw.end_time
                   )
             )
             SELECT AVG(val) as mean,

@@ -404,7 +404,7 @@ def _cleared_threads(current_threads: int | None, server_id: str) -> bool:
                 FROM global_status_snapshots
                 WHERE server_id = ?
                   AND variable_name = 'Threads_running'
-                  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
+                  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
                 """,
                 (server_id,),
             ).fetchone()

@@ -291,7 +291,7 @@ def _discover_suspect_digests(
           -- write-side full scans are a primary lock-cascade cause this project
           -- targets, so they must remain eligible — not filtered out.
           AND CAST(rows_examined AS REAL) / MAX(rows_sent, 1) >= ?
-        GROUP BY digest
+        GROUP BY +digest
         ORDER BY MAX(CAST(rows_examined AS REAL) / MAX(rows_sent, 1)) DESC
         LIMIT ?
     """

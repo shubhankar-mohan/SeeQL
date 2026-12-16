@@ -24,7 +24,7 @@ def _seed_lock_cascade(db_path):
     for _ in range(3):
         conn.execute(
             "INSERT INTO lock_wait_snapshots (snapshot_time, server_id, wait_seconds) "
-            "VALUES (datetime('now'), 'default', 15)"
+            "VALUES (strftime('%Y-%m-%dT%H:%M:%f','now'), 'default', 15)"
         )
     conn.commit()
     conn.close()

@@ -107,16 +107,16 @@ def _is_fresh(conn, table: str, server_id: str) -> bool:
     interpolation below is not a SQL-injection vector.
 
     NOTE: snapshot_time is stored as a naive-UTC 'T'-separated string (repo
-    convention), while datetime('now', ...) is space-separated. The column
-    is always wrapped in REPLACE(...,'T',' ') before comparison — a raw
-    compare would silently match everything, since 'T' > ' ' lexicographically
-    (see tests/test_timestamp_boundaries.py).
+    convention), while datetime('now', ...) is space-separated, so comparing
+    the two matches the whole day ('T' > ' '). The cutoff is therefore built
+    in the stored format, which also lets the filter use the time index
+    (see tests/test_time_window_index_use.py).
     """
     row = conn.execute(
         f"""
         SELECT 1 FROM {table}
         WHERE server_id = ?
-          AND datetime(REPLACE(snapshot_time, 'T', ' ')) >= datetime('now', ?)
+          AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
         LIMIT 1
         """,
         (server_id, f"-{FRESHNESS_WINDOW_MINUTES} minutes"),
@@ -266,7 +266,7 @@ def _update_lock_metrics(conn, server_id):
         SELECT COUNT(*) as cnt, COALESCE(MAX(wait_seconds), 0) as max_wait
         FROM lock_wait_snapshots
         WHERE server_id = ?
-          AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-2 minutes')
+          AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-2 minutes')
     """, (server_id,)).fetchone()
 
     if row:

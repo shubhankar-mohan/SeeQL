@@ -45,7 +45,7 @@ SELECT COUNT(*) as lock_count,
        MAX(wait_seconds) as max_wait_sec,
        AVG(wait_seconds) as avg_wait_sec
 FROM lock_wait_snapshots
-WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', ?)
+WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
   AND server_id = ?
 """
 
@@ -87,7 +87,7 @@ WHERE snapshot_time = (
     SELECT MAX(snapshot_time) FROM gcp_metric_snapshots WHERE server_id = ?
 )
   AND server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now','-15 minutes')
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
 """
 
 CURRENT_QPS = """
@@ -110,14 +110,16 @@ ORDER BY detected_at DESC
 """
 
 NEW_QUERY_FINGERPRINTS = """
-SELECT DISTINCT digest, digest_text, schema_name
-FROM query_digest_snapshots
-WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-  AND server_id = ?
-  AND digest NOT IN (
-    SELECT DISTINCT digest FROM query_digest_snapshots
-    WHERE datetime(REPLACE(snapshot_time,'T',' ')) < datetime('now', '-1 hour')
-      AND server_id = ?
+SELECT DISTINCT q.digest, q.digest_text, q.schema_name
+FROM query_digest_snapshots q
+WHERE q.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
+  AND q.server_id = ?
+  AND NOT EXISTS (
+    -- +server_id: look up by (digest, snapshot_time), not through all history
+    SELECT 1 FROM query_digest_snapshots p
+    WHERE p.digest = q.digest
+      AND p.snapshot_time < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
+      AND +p.server_id = ?
   )
 """
 
@@ -127,16 +129,16 @@ WITH recent AS (
            AVG(avg_time_sec) as recent_avg,
            SUM(exec_count) as recent_execs
     FROM query_digest_snapshots
-    WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
+    WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
       AND server_id = ?
-    GROUP BY digest
+    GROUP BY +digest
 ),
 baseline AS (
     SELECT digest, AVG(avg_time_sec) as baseline_avg
     FROM query_digest_snapshots
-    WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
+    WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
       AND server_id = ?
-    GROUP BY digest
+    GROUP BY +digest
 )
 SELECT r.digest, r.digest_text, r.schema_name,
        r.recent_avg, b.baseline_avg,
@@ -168,14 +170,14 @@ SELECT AVG(raw_value) as avg_value
 FROM global_status_snapshots g
 WHERE g.variable_name = 'Threads_running'
   AND g.server_id = ?
-  AND datetime(REPLACE(g.snapshot_time,'T',' ')) >= datetime('now','-28 days')
+  AND g.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
   AND strftime('%w', REPLACE(g.snapshot_time,'T',' ')) = strftime('%w','now')
   AND strftime('%H', REPLACE(g.snapshot_time,'T',' ')) = strftime('%H','now')
   AND NOT EXISTS (
     SELECT 1 FROM incident_windows w
     WHERE w.server_id = g.server_id
-      AND datetime(REPLACE(g.snapshot_time,'T',' '))
-          BETWEEN datetime(REPLACE(w.start_time,'T',' ')) AND datetime(REPLACE(w.end_time,'T',' '))
+      AND g.snapshot_time
+          BETWEEN w.start_time AND w.end_time
   )
 """
 
@@ -184,14 +186,14 @@ SELECT AVG(per_second) as avg_qps
 FROM global_status_snapshots g
 WHERE g.variable_name = 'Queries'
   AND g.server_id = ?
-  AND datetime(REPLACE(g.snapshot_time,'T',' ')) >= datetime('now','-28 days')
+  AND g.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
   AND strftime('%w', REPLACE(g.snapshot_time,'T',' ')) = strftime('%w','now')
   AND strftime('%H', REPLACE(g.snapshot_time,'T',' ')) = strftime('%H','now')
   AND NOT EXISTS (
     SELECT 1 FROM incident_windows w
     WHERE w.server_id = g.server_id
-      AND datetime(REPLACE(g.snapshot_time,'T',' '))
-          BETWEEN datetime(REPLACE(w.start_time,'T',' ')) AND datetime(REPLACE(w.end_time,'T',' '))
+      AND g.snapshot_time
+          BETWEEN w.start_time AND w.end_time
   )
 """
 
@@ -200,7 +202,7 @@ SELECT DATE(snapshot_time) as day, AVG(avg_time_sec) as daily_avg
 FROM query_digest_snapshots
 WHERE digest = ?
   AND server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-30 days')
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days')
 GROUP BY DATE(snapshot_time)
 ORDER BY day ASC
 """
@@ -244,7 +246,7 @@ SELECT * FROM (
     FROM query_digest_snapshots
     WHERE digest = ?
       AND server_id = ?
-      AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', ?)
+      AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
     ORDER BY snapshot_time DESC
     LIMIT 2000
 )
@@ -275,7 +277,7 @@ RECENT_ANALYSES = """
 SELECT analyzed_at, analysis_type, severity, findings, recommendations
 FROM agent_analyses
 WHERE server_id = ?
-  AND datetime(REPLACE(analyzed_at,'T',' ')) >= datetime('now', ?)
+  AND analyzed_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
 ORDER BY analyzed_at DESC
 LIMIT ?
 """
@@ -297,20 +299,20 @@ SELECT MAX(CAST(raw_value AS REAL)) as peak_threads
 FROM global_status_snapshots
 WHERE variable_name = 'Threads_running'
   AND server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 day')
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 day')
 """
 
 LONGEST_LOCK_24H = """
 SELECT MAX(wait_seconds) as longest_wait_sec, COUNT(*) as total_lock_events
 FROM lock_wait_snapshots
 WHERE server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 day')
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 day')
 """
 
 PREVIOUS_RECOMMENDATIONS = """
 SELECT analyzed_at, severity, recommendations
 FROM agent_analyses
-WHERE datetime(REPLACE(analyzed_at,'T',' ')) >= datetime('now', '-1 day')
+WHERE analyzed_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 day')
   AND server_id = ?
   AND recommendations IS NOT NULL
   AND recommendations != '""'

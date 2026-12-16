@@ -164,7 +164,7 @@ def _recent_ddl_impl(
                old_schema_hash, new_schema_hash, old_ddl, new_ddl
         FROM ddl_changes
         WHERE server_id = ?
-          AND datetime(REPLACE(detected_at,'T',' ')) >= datetime('now', ?)
+          AND detected_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
         ORDER BY detected_at DESC
         LIMIT ?
     """
