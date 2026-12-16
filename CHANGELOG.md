@@ -4,6 +4,28 @@ All notable changes to SeeQL will be documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Security
+- Patched the fixable HIGH/CRITICAL CVEs published since 0.2.1: `PyJWT` →
+  2.14.0, `anyio` → 4.14.2, `certifi` → 2026.10.18, `mcp` → 1.30.0, `pyasn1` →
+  0.6.5, `urllib3` → 2.8.0. The image now also installs Debian security updates.
+
+### Fixed
+- Retention is safe on a large backlog: deletes run in committed batches
+  (`retention.batch_rows`, default 10,000) so collectors keep writing, and
+  `VACUUM` is gone. Freed pages are reused, so the file stops growing but does
+  not shrink. `monitoring_db.max_size_mb` now caps live data, not file size.
+- `seeql serve` aborts investigations orphaned by a restart, as `seeql run` did.
+- Dashboard, API, agent and alert queries no longer read the whole history:
+  time windows use the time indexes, and "has data" checks stop at the first row.
+- The "7 day" execution count on `/dashboard/todo` summed all history.
+
+### Changed
+- `/api/v1/schemas` lists schemas and tables from the latest snapshots only.
+- Query detail totals cover the last 30 days. Full-scan index suggestions use
+  query plans captured in the last 24 hours.
+
 ## [0.2.1] — 2026-09-04
 
 ### Security

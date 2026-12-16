@@ -82,7 +82,7 @@ def queries_top(
         WHERE snapshot_time BETWEEN ? AND ?
           {_sf(server)}
           {extra_where}
-        GROUP BY digest
+        GROUP BY +digest
         ORDER BY {sort_col} DESC
         LIMIT ?
     """
@@ -114,12 +114,14 @@ def query_trend(
 def query_explain(digest: str, server: str = QueryParam(default=None)):
     """Latest EXPLAIN capture for a query digest."""
     server = resolve_server_id(server)
+    # +server_id keeps SQLite on the (digest, captured_at) index; on the
+    # server_id one it walks back through history until the digest turns up.
     sql = f"""
         SELECT captured_at, digest_text, schema_name, explain_json,
                total_time_sec, avg_time_sec, exec_count
         FROM explain_captures
         WHERE digest = ?
-          {_sf(server)}
+          {"AND +server_id = ?" if server else ""}
         ORDER BY captured_at DESC
         LIMIT 1
     """
@@ -139,16 +141,16 @@ def query_regressions(
             SELECT digest, digest_text, AVG(avg_time_sec) as recent_avg,
                    SUM(exec_count) as recent_execs
             FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
+            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
               {sf}
-            GROUP BY digest
+            GROUP BY +digest
         ),
         baseline AS (
             SELECT digest, AVG(avg_time_sec) as baseline_avg
             FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
+            WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
               {sf}
-            GROUP BY digest
+            GROUP BY +digest
         )
         SELECT r.digest, r.digest_text, r.recent_avg, b.baseline_avg,
                r.recent_avg / NULLIF(b.baseline_avg, 0) as regression_factor,
@@ -351,32 +353,38 @@ def locks_history(
 def list_schemas(server: str = QueryParam(default=None)):
     """
     Returns `{schemas: [names], tables: [{schema, name}]}` for the
-    schema/table filter dropdowns on the dashboard. Cached per-request;
-    deduped across `query_digest_snapshots`, `table_io_snapshots`, and
-    `schema_snapshots`.
+    schema/table filter dropdowns on the dashboard, from the latest snapshot of
+    `query_digest_snapshots`, `table_io_snapshots` and `schema_snapshots`.
     """
     server = resolve_server_id(server)
+
+    def latest(table: str) -> str:
+        return (f"AND snapshot_time = (SELECT MAX(snapshot_time) FROM {table} "
+                f"WHERE server_id = ?)")
 
     schemas_sql = f"""
         SELECT name FROM (
             SELECT DISTINCT schema_name AS name
             FROM query_digest_snapshots
             WHERE schema_name IS NOT NULL
+              {latest('query_digest_snapshots')}
               {_sf(server)}
             UNION
             SELECT DISTINCT object_schema AS name
             FROM table_io_snapshots
             WHERE object_schema IS NOT NULL
+              {latest('table_io_snapshots')}
               {_sf(server)}
             UNION
             SELECT DISTINCT table_schema AS name
             FROM schema_snapshots
             WHERE table_schema IS NOT NULL
+              {latest('schema_snapshots')}
               {_sf(server)}
         )
         ORDER BY name
     """
-    schemas_params = (*_sp(server), *_sp(server), *_sp(server))
+    schemas_params = (server,) * 6  # latest() + _sf() per source
     schemas = [r["name"] for r in query_rows(schemas_sql, schemas_params)]
 
     tables_sql = f"""
@@ -384,17 +392,19 @@ def list_schemas(server: str = QueryParam(default=None)):
             SELECT object_schema AS schema, table_name AS name
             FROM table_io_snapshots
             WHERE object_schema IS NOT NULL
+              {latest('table_io_snapshots')}
               {_sf(server)}
             UNION
             SELECT table_schema AS schema, table_name AS name
             FROM schema_snapshots
             WHERE table_schema IS NOT NULL
+              {latest('schema_snapshots')}
               {_sf(server)}
         )
         GROUP BY schema, name
         ORDER BY schema, name
     """
-    tables_params = (*_sp(server), *_sp(server))
+    tables_params = (server,) * 4
     tables = query_rows(tables_sql, tables_params)
 
     return {"schemas": schemas, "tables": tables}

@@ -25,7 +25,8 @@ monitoring_db:
   path: "data/mysql_monitor.db"     # Relative to project root
   wal_mode: true                    # WAL = concurrent reads during writes
   busy_timeout_ms: 5000             # Wait up to 5s if DB is locked
-  max_size_mb: 5000                 # Max SQLite DB size in MB, override with SEEQL_DB_MAX_SIZE_MB
+  max_size_mb: 5000                 # Max live data (file minus freelist) in MB; above it retention
+                                    # is halved until it fits. Override with SEEQL_DB_MAX_SIZE_MB
 
 # --- Collection Intervals (seconds) ---
 intervals:
@@ -64,6 +65,7 @@ slow_loop:
 # --- Data Retention ---
 retention:
   days: 90                      # Global default retention
+  batch_rows: 10000             # Rows per committed DELETE batch; the writer lock is released between batches
   metric_snapshots: 90
   query_digests: 90
   schema_snapshots: 180

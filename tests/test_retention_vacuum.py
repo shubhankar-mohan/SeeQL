@@ -8,6 +8,9 @@ same `with` block, a busy server (total_deleted > 1000) would hit the
 VACUUM error, which propagated out of the context manager and rolled back
 every DELETE that had just run — so retention silently deleted nothing and
 the monitoring DB grew unbounded. This guards that the deletes survive.
+
+Retention no longer VACUUMs at all (see test_retention_batching.py); the
+test stays as a guard that a large stale backlog is really deleted.
 """
 
 import config as config_module

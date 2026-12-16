@@ -15,10 +15,10 @@ aiofiles==25.1.0
 annotated-doc==0.0.4
 annotated-types==0.7.0
 anthropic==0.84.0
-anyio==4.12.1
+anyio==4.14.2
 APScheduler==3.11.2
 attrs==26.1.0
-certifi==2026.2.25
+certifi==2026.10.18
 cffi==2.0.0
 charset-normalizer==3.4.5
 click==8.3.1
@@ -51,7 +51,7 @@ jiter==0.13.0
 jsonschema-specifications==2025.9.1
 jsonschema==4.26.0
 MarkupSafe==3.0.3
-mcp==1.28.1
+mcp==1.30.0
 msgpack==1.2.1
 mysql-connector-python==9.6.0
 openai==2.44.0
@@ -62,13 +62,13 @@ prometheus_client==0.24.1
 proto-plus==1.27.1
 protobuf==6.33.5
 pyasn1_modules==0.4.2
-pyasn1==0.6.4
+pyasn1==0.6.5
 pycparser==3.0
 pydantic_core==2.41.5
 pydantic-settings==2.14.2
 pydantic==2.12.5
 Pygments==2.19.2
-PyJWT==2.13.0
+PyJWT==2.14.0
 pytest-cov==7.1.0
 pytest-mock==3.15.1
 pytest==9.0.2
@@ -88,7 +88,7 @@ tqdm==4.68.3
 typing_extensions==4.15.0
 typing-inspection==0.4.2
 tzlocal==5.3.1
-urllib3==2.7.0
+urllib3==2.8.0
 uvicorn==0.41.0
 uvloop==0.22.1
 watchfiles==1.1.1

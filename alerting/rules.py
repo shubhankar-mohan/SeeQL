@@ -31,7 +31,7 @@ def evaluate_lock_cascade(rule_config: dict, server_id: str = "default") -> Aler
         row = conn.execute("""
             SELECT COUNT(*) as cnt, MAX(wait_seconds) as max_wait
             FROM lock_wait_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-2 minutes')
+            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-2 minutes')
               AND server_id = ?
         """, (server_id,)).fetchone()
 
@@ -71,7 +71,7 @@ def evaluate_threads_running_spike(rule_config: dict, server_id: str = "default"
             SELECT AVG(raw_value) as avg_val FROM global_status_snapshots
             WHERE variable_name = 'Threads_running'
               AND server_id = ?
-              AND datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-25 hours') AND datetime('now', '-1 hour')
+              AND snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-25 hours') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
         """, (server_id,)).fetchone()
 
     if not current or not baseline or not baseline["avg_val"]:
@@ -110,16 +110,16 @@ def evaluate_query_regression(rule_config: dict, server_id: str = "default") -> 
             WITH recent AS (
                 SELECT digest, digest_text, AVG(avg_time_sec) as recent_avg
                 FROM query_digest_snapshots
-                WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
+                WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
                   AND server_id = ?
-                GROUP BY digest
+                GROUP BY +digest
             ),
             baseline AS (
                 SELECT digest, AVG(avg_time_sec) as baseline_avg
                 FROM query_digest_snapshots
-                WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
+                WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
                   AND server_id = ?
-                GROUP BY digest
+                GROUP BY +digest
             )
             SELECT r.digest, r.digest_text, r.recent_avg, b.baseline_avg,
                    r.recent_avg / NULLIF(b.baseline_avg, 0) as factor
@@ -157,7 +157,7 @@ def evaluate_ddl_change(rule_config: dict, server_id: str = "default") -> Alert 
         rows = conn.execute("""
             SELECT table_schema, table_name, change_type, detected_at
             FROM ddl_changes
-            WHERE datetime(REPLACE(detected_at,'T',' ')) >= datetime('now', '-35 minutes')
+            WHERE detected_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-35 minutes')
               AND server_id = ?
         """, (server_id,)).fetchall()
 
@@ -182,7 +182,7 @@ def evaluate_high_cpu(rule_config: dict, server_id: str = "default") -> Alert | 
             SELECT value FROM gcp_metric_snapshots
             WHERE metric_name = 'cpu_utilization'
               AND server_id = ?
-              AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-15 minutes')
+              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
             ORDER BY snapshot_time DESC LIMIT 1
         """, (server_id,)).fetchone()
 
@@ -213,7 +213,7 @@ def evaluate_high_memory(rule_config: dict, server_id: str = "default") -> Alert
             SELECT value FROM gcp_metric_snapshots
             WHERE metric_name = 'memory_utilization'
               AND server_id = ?
-              AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-15 minutes')
+              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
             ORDER BY snapshot_time DESC LIMIT 1
         """, (server_id,)).fetchone()
 
@@ -247,7 +247,7 @@ def evaluate_deadlock(rule_config: dict, server_id: str = "default") -> Alert | 
             SELECT snapshot_time, parsed_json
             FROM innodb_status_snapshots
             WHERE section_name = 'LATEST DETECTED DEADLOCK'
-              AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-10 minutes')
+              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
               AND server_id = ?
               AND parsed_json IS NOT NULL
             ORDER BY snapshot_time DESC LIMIT 1

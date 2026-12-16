@@ -30,14 +30,14 @@ def anomaly_db(tmp_path, test_config):
     values = [8, 9, 10, 11, 12, 9, 10, 13, 8, 10, 11, 9, 10, 12, 10,
               8, 11, 10, 9, 10, 10, 11, 9, 10, 12, 10, 8, 11, 10, 9]
     for i, val in enumerate(values):
-        ts = (now - timedelta(minutes=180 - i * 5)).strftime("%Y-%m-%d %H:%M:%S")
+        ts = (now - timedelta(minutes=180 - i * 5)).strftime("%Y-%m-%dT%H:%M:%S")
         conn.execute(
             "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) VALUES (?, ?, ?)",
             (ts, "Threads_running", val),
         )
 
     # Add a current value that is an anomaly (very high)
-    current_ts = (now - timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S")
+    current_ts = (now - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S")
     conn.execute(
         "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) VALUES (?, ?, ?)",
         (current_ts, "Threads_running", 50),  # way above baseline
@@ -52,7 +52,7 @@ def anomaly_db(tmp_path, test_config):
     # Ratio = 1 - reads/requests. For hit_ratio=0.999 → reads=1000, requests=1e6.
     # For hit_ratio=0.95 (sharp drop) → reads=50000, requests=1e6.
     for i in range(30):
-        ts = (now - timedelta(minutes=180 - i * 5)).strftime("%Y-%m-%d %H:%M:%S")
+        ts = (now - timedelta(minutes=180 - i * 5)).strftime("%Y-%m-%dT%H:%M:%S")
         conn.execute(
             "INSERT INTO buffer_pool_snapshots (snapshot_time, pool_id, pool_size, free_buffers, database_pages, dirty_pages, pending_reads, pages_read, pages_written, hit_ratio) "
             "VALUES (?, 0, 100000, 5000, 90000, 100, 0, 1000, 500, ?)",
@@ -107,7 +107,7 @@ class TestHighZOptOutRespected:
         reads_series = [18000, 22000, 19000, 21000, 20000, 18500,
                         21500, 19500, 20500, 20000, 19000, 21000] * 3
         for i, reads in enumerate(reads_series):
-            ts = (now - timedelta(minutes=180 - i * 5)).strftime("%Y-%m-%d %H:%M:%S")
+            ts = (now - timedelta(minutes=180 - i * 5)).strftime("%Y-%m-%dT%H:%M:%S")
             conn.execute(
                 "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) VALUES (?, ?, ?)",
                 (ts, "Innodb_buffer_pool_reads", reads),
@@ -118,7 +118,7 @@ class TestHighZOptOutRespected:
             )
         # Current: hit ratio IMPROVES sharply (reads drop to 2000 -> ratio 0.998,
         # many sigma ABOVE the ~0.98 baseline).
-        cur = (now - timedelta(seconds=30)).strftime("%Y-%m-%d %H:%M:%S")
+        cur = (now - timedelta(seconds=30)).strftime("%Y-%m-%dT%H:%M:%S")
         conn.execute(
             "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) VALUES (?, ?, ?)",
             (cur, "Innodb_buffer_pool_reads", 2000),
@@ -271,7 +271,7 @@ class TestIncidentExclusionAndVarianceFloor:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         def fmt(dt):
-            return dt.strftime("%Y-%m-%d %H:%M:%S")
+            return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
         # 3 weeks of same-hour/same-weekday history using pure whole-day
         # offsets (7/14/21 days), so hour-of-day and day-of-week always match
@@ -335,13 +335,13 @@ class TestIncidentExclusionAndVarianceFloor:
         conn = sqlite3.connect(str(anomaly_db))
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         for i in range(20):
-            ts = (now - timedelta(minutes=35 + i * 60)).strftime("%Y-%m-%d %H:%M:%S")
+            ts = (now - timedelta(minutes=35 + i * 60)).strftime("%Y-%m-%dT%H:%M:%S")
             conn.execute(
                 "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) "
                 "VALUES (?, 'Threads_connected', 1)",
                 (ts,),
             )
-        current_ts = (now - timedelta(seconds=20)).strftime("%Y-%m-%d %H:%M:%S")
+        current_ts = (now - timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%S")
         conn.execute(
             "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) "
             "VALUES (?, 'Threads_connected', 3)",
@@ -398,7 +398,7 @@ class TestCustomBaselineIncidentExclusion:
         now = datetime.now(timezone.utc).replace(tzinfo=None)
 
         def fmt(dt):
-            return dt.strftime("%Y-%m-%d %H:%M:%S")
+            return dt.strftime("%Y-%m-%dT%H:%M:%S")
 
         def hour_anchor(hours_ago):
             # Truncate to the top of the hour first so rows offset by a few

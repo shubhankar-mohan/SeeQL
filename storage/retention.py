@@ -6,9 +6,14 @@ from growing unbounded. Default retention: 90 days.
 
 Each table has its own timestamp column name, so we handle them
 individually.
+
+Deletes run in small committed batches and the file is never VACUUMed:
+freed pages go to SQLite's freelist and are reused by new inserts, so the
+file stops growing without being rewritten. See run_retention_cleanup().
 """
 
 import os
+import time
 import logging
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -68,6 +73,16 @@ PER_TABLE_RETENTION_DAYS = {
 }
 
 
+# Rows deleted per committed batch. Each batch holds the writer lock only for
+# its own DELETE, so collectors keep writing while a large backlog is purged.
+DEFAULT_BATCH_ROWS = 10_000
+
+# Pause between batches so threads waiting on the writer lock get it.
+# threading.Lock is not FIFO: without a pause the purge loop re-acquires the
+# lock immediately and collectors still starve.
+_BATCH_PAUSE_SEC = 0.05
+
+
 def _retention_for(table: str, default_days: int) -> int:
     """Resolve retention for a table, applying per-table overrides first.
 
@@ -101,35 +116,106 @@ def _get_db_path() -> Path:
     return Path(config.get("monitoring_db", {}).get("path", "data/mysql_monitor.db"))
 
 
-def _delete_older_than(conn, retention_days: int) -> int:
-    """Delete rows older than retention_days from all tables, respecting
-    per-table overrides. Returns total deleted."""
-    total_deleted = 0
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
+def _batch_rows() -> int:
+    """Rows per committed DELETE batch (``retention.batch_rows``)."""
+    raw = get_config().get("retention", {}).get("batch_rows", DEFAULT_BATCH_ROWS)
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        logger.warning("Invalid retention.batch_rows %r; using %d", raw, DEFAULT_BATCH_ROWS)
+        return DEFAULT_BATCH_ROWS
+
+
+def _delete_table_older_than(table: str, ts_col: str, cutoff: str, batch_rows: int) -> int:
+    """Delete rows with ``ts_col < cutoff`` in batches, committing each one.
+
+    Every batch takes and releases the writer lock through its own
+    ``get_mon_connection()`` block, so a backlog of millions of rows never
+    holds the lock (and every collector) for the whole purge, and a failure
+    part-way through keeps the batches already committed. Raises on failure.
+    """
+    deleted_total = 0
+    while True:
+        with get_mon_connection() as conn:
+            cursor = conn.execute(
+                f"DELETE FROM {table} WHERE rowid IN ("
+                f"SELECT rowid FROM {table} WHERE {ts_col} < ? LIMIT ?)",
+                (cutoff, batch_rows),
+            )
+            deleted = cursor.rowcount
+        deleted_total += deleted
+        if deleted < batch_rows:
+            return deleted_total
+        time.sleep(_BATCH_PAUSE_SEC)
+
+
+def _delete_older_than(retention_days: int, now: datetime | None = None) -> dict[str, int]:
+    """Delete rows older than ``retention_days`` from every retention table,
+    respecting per-table overrides.
+
+    Returns table -> rows deleted, or -1 for a table whose cleanup failed.
+    One table failing does not stop the others.
+    """
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    batch_rows = _batch_rows()
+    results: dict[str, int] = {}
 
     for table, ts_col in RETENTION_TABLES.items():
         table_days = _retention_for(table, retention_days)
         cutoff = (now - timedelta(days=table_days)).isoformat()
+        started = time.monotonic()
         try:
-            cursor = conn.execute(
-                f"DELETE FROM {table} WHERE {ts_col} < ?", (cutoff,)
-            )
-            deleted = cursor.rowcount
-            total_deleted += deleted
-            if deleted > 0:
-                logger.info(f"  {table}: deleted {deleted} rows (retention: {table_days}d)")
+            deleted = _delete_table_older_than(table, ts_col, cutoff, batch_rows)
         except Exception as e:
             logger.warning(f"  {table}: cleanup failed: {e}")
+            results[table] = -1
+            continue
+        results[table] = deleted
+        if deleted > 0:
+            logger.info(
+                f"  {table}: deleted {deleted} rows (kept {table_days}d) "
+                f"in {time.monotonic() - started:.1f}s"
+            )
 
-    return total_deleted
+    return results
+
+
+def _live_data_bytes() -> int:
+    """Bytes of the DB file holding live data: pages minus the freelist.
+
+    The file itself never shrinks without VACUUM, so the size guard must
+    measure this instead of ``os.path.getsize``.
+    """
+    with get_mon_connection() as conn:
+        page_size = conn.execute("PRAGMA page_size").fetchone()[0]
+        page_count = conn.execute("PRAGMA page_count").fetchone()[0]
+        freelist = conn.execute("PRAGMA freelist_count").fetchone()[0]
+    return (page_count - freelist) * page_size
+
+
+def _truncate_wal() -> None:
+    """Checkpoint and truncate the WAL after a purge.
+
+    A large purge grows the -wal file, and SQLite keeps reusing it at that
+    size. A TRUNCATE checkpoint gives the space back. Best effort: if a
+    reader blocks the checkpoint, the next one completes it.
+    """
+    try:
+        with get_mon_connection() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except Exception as e:
+        logger.debug(f"WAL checkpoint after retention skipped: {e}")
 
 
 def check_db_size() -> bool:
     """
-    Check if the SQLite DB file exceeds the configured max size.
+    Check if the live data in the SQLite DB exceeds the configured max size.
 
     If it does, aggressively reduce retention (halving days each round)
-    until the DB is under the limit or retention hits 1 day.
+    until live data is under the limit or retention hits 1 day.
+
+    Live data is page_count minus freelist pages: retention never VACUUMs, so
+    the file keeps its size and freed pages are reused instead.
 
     Returns True if the DB is within limits, False if it could not be
     brought under the limit.
@@ -147,12 +233,12 @@ def check_db_size() -> bool:
     if not db_path.exists():
         return True
 
-    current_size = os.path.getsize(db_path)
+    current_size = _live_data_bytes()
     if current_size <= max_size_bytes:
         return True
 
     logger.warning(
-        f"DB size {current_size / (1024*1024):.1f} MB exceeds limit of {max_size_mb} MB. "
+        f"DB live data {current_size / (1024*1024):.1f} MB exceeds limit of {max_size_mb} MB. "
         f"Running aggressive retention cleanup."
     )
 
@@ -162,23 +248,16 @@ def check_db_size() -> bool:
     while current_size > max_size_bytes and retention_days > 1:
         retention_days = max(1, retention_days // 2)
         logger.warning(f"Aggressive cleanup: trimming to {retention_days} day(s) retention")
+        _delete_older_than(retention_days)
+        current_size = _live_data_bytes()
+        logger.info(f"DB live data after cleanup: {current_size / (1024*1024):.1f} MB")
 
-        with get_mon_connection() as conn:
-            deleted = _delete_older_than(conn, retention_days)
-            if deleted > 0:
-                # COMMIT the deletes before VACUUM — see run_retention_cleanup()
-                # for why running VACUUM inside this transaction is unsafe.
-                conn.commit()
-                conn.execute("VACUUM")
-                logger.info(f"VACUUM complete after aggressive cleanup ({deleted} rows deleted)")
-
-        current_size = os.path.getsize(db_path)
-        logger.info(f"DB size after cleanup: {current_size / (1024*1024):.1f} MB")
+    _truncate_wal()
 
     if current_size > max_size_bytes:
         logger.error(
-            f"DB size {current_size / (1024*1024):.1f} MB still exceeds limit of {max_size_mb} MB "
-            f"after aggressive cleanup with 1-day retention."
+            f"DB live data {current_size / (1024*1024):.1f} MB still exceeds limit of "
+            f"{max_size_mb} MB after aggressive cleanup with 1-day retention."
         )
         return False
 
@@ -190,46 +269,27 @@ def run_retention_cleanup() -> dict[str, int]:
     Delete rows older than the configured retention period, respecting
     per-table overrides.
 
+    Deletes run in committed batches of ``retention.batch_rows`` (default
+    10,000), releasing the writer lock between batches. The file is not
+    VACUUMed: on a multi-GB DB that needs as much free disk again, locks out
+    every writer for minutes, and with ``temp_store = MEMORY`` builds its copy
+    in RAM. Freed pages are reused, so the file stops growing instead.
+
     Returns:
-        Dict of table_name -> rows_deleted.
+        Dict of table_name -> rows_deleted (-1 if that table's cleanup failed).
     """
     config = get_config()
     retention_days = config.get("retention", {}).get("days", 90)
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     logger.info(
         f"Running retention cleanup: default {retention_days}d "
         f"(per-table overrides: {PER_TABLE_RETENTION_DAYS})"
     )
 
-    results = {}
-    total_deleted = 0
-
-    with get_mon_connection() as conn:
-        for table, ts_col in RETENTION_TABLES.items():
-            table_days = _retention_for(table, retention_days)
-            cutoff = (now - timedelta(days=table_days)).isoformat()
-            try:
-                cursor = conn.execute(
-                    f"DELETE FROM {table} WHERE {ts_col} < ?", (cutoff,)
-                )
-                deleted = cursor.rowcount
-                results[table] = deleted
-                total_deleted += deleted
-                if deleted > 0:
-                    logger.info(f"  {table}: deleted {deleted} rows (kept {table_days}d)")
-            except Exception as e:
-                logger.warning(f"  {table}: cleanup failed: {e}")
-                results[table] = -1
-
-        # COMMIT the deletes before VACUUM — VACUUM cannot run inside the
-        # transaction the DELETEs opened, and failing here used to roll
-        # back the entire cleanup.
-        if total_deleted > 1000:
-            conn.commit()
-            logger.info(f"Running VACUUM after deleting {total_deleted} rows...")
-            conn.execute("VACUUM")
-            logger.info("VACUUM complete.")
+    results = _delete_older_than(retention_days)
+    total_deleted = sum(n for n in results.values() if n > 0)
+    if total_deleted:
+        _truncate_wal()
 
     logger.info(f"Retention cleanup complete: {total_deleted} total rows deleted")
 

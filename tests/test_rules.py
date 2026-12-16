@@ -47,14 +47,14 @@ def _seed_regression(db_path, digest_text):
     conn.execute(
         """INSERT INTO query_digest_snapshots
            (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-           VALUES (datetime('now','-5 minutes'), 'default', '0xREG', ?, 100, 0.30)""",
+           VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-5 minutes'), 'default', '0xREG', ?, 100, 0.30)""",
         (digest_text,),
     )
     # Baseline (3 days ago): low avg latency.
     conn.execute(
         """INSERT INTO query_digest_snapshots
            (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-           VALUES (datetime('now','-3 days'), 'default', '0xREG', ?, 50, 0.02)""",
+           VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-3 days'), 'default', '0xREG', ?, 50, 0.02)""",
         (digest_text,),
     )
     conn.commit()
@@ -230,13 +230,13 @@ class TestQueryRegressionAbsoluteFloor:
         conn.execute(
             """INSERT INTO query_digest_snapshots
                (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-               VALUES (datetime('now','-5 minutes'), 'default', ?, 'SELECT 1', 100, ?)""",
+               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-5 minutes'), 'default', ?, 'SELECT 1', 100, ?)""",
             (digest, recent_avg),
         )
         conn.execute(
             """INSERT INTO query_digest_snapshots
                (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-               VALUES (datetime('now','-3 days'), 'default', ?, 'SELECT 1', 100, ?)""",
+               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-3 days'), 'default', ?, 'SELECT 1', 100, ?)""",
             (digest, baseline_avg),
         )
         conn.commit()
@@ -311,7 +311,7 @@ class TestDeadlockDedup:
         conn.execute(
             """INSERT INTO innodb_status_snapshots
                (snapshot_time, server_id, section_name, section_data, parsed_json)
-               VALUES (datetime('now', ?), 'default', 'LATEST DETECTED DEADLOCK', ?, ?)""",
+               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now', ?), 'default', 'LATEST DETECTED DEADLOCK', ?, ?)""",
             (now_offset_sql, f"{deadlock_at} 0x1\n*** (1) TRANSACTION:", parsed_json),
         )
         conn.commit()

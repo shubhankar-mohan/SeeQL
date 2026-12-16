@@ -96,8 +96,8 @@ def suggest_indexes() -> list[dict]:
                SUM(no_index_used) as no_index_used,
                MAX(last_seen) as last_seen
         FROM query_digest_snapshots
-        WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-24 hours')
-        GROUP BY digest
+        WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
+        GROUP BY +digest
         HAVING (SUM(full_scans) > 0 OR SUM(no_index_used) > 0
                 OR (SUM(rows_sent) > 0 AND CAST(SUM(rows_examined) AS REAL) / SUM(rows_sent) > 100))
         ORDER BY SUM(total_time_sec) DESC
@@ -177,8 +177,9 @@ def suggest_indexes() -> list[dict]:
         SELECT digest, digest_text, schema_name, explain_json,
                total_time_sec, avg_time_sec, exec_count
         FROM explain_captures
-        WHERE explain_json LIKE '%"access_type": "ALL"%'
-           OR explain_json LIKE '%"access_type":"ALL"%'
+        WHERE captured_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
+          AND (explain_json LIKE '%"access_type": "ALL"%'
+               OR explain_json LIKE '%"access_type":"ALL"%')
         ORDER BY total_time_sec DESC
         LIMIT 10
     """)
@@ -237,8 +238,8 @@ def get_queries_to_optimize() -> list[dict]:
                MAX(last_seen) as last_seen,
                MIN(snapshot_time) as first_seen
         FROM query_digest_snapshots
-        WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-24 hours')
-        GROUP BY digest
+        WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
+        GROUP BY +digest
         ORDER BY SUM(total_time_sec) DESC
         LIMIT 15
     """)
@@ -280,12 +281,12 @@ def get_queries_to_optimize() -> list[dict]:
             WITH recent AS (
                 SELECT AVG(avg_time_sec) as recent_avg
                 FROM query_digest_snapshots
-                WHERE digest = ? AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
+                WHERE digest = ? AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
             ),
             baseline AS (
                 SELECT AVG(avg_time_sec) as baseline_avg
                 FROM query_digest_snapshots
-                WHERE digest = ? AND datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
+                WHERE digest = ? AND snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
             )
             SELECT recent_avg, baseline_avg,
                    recent_avg / NULLIF(baseline_avg, 0) as factor
@@ -302,11 +303,12 @@ def get_queries_to_optimize() -> list[dict]:
         # Get frequency stats
         freq = query_single("""
             SELECT
-                SUM(CASE WHEN datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour') THEN exec_count ELSE 0 END) as last_1h,
-                SUM(CASE WHEN datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-24 hours') THEN exec_count ELSE 0 END) as last_24h,
+                SUM(CASE WHEN snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour') THEN exec_count ELSE 0 END) as last_1h,
+                SUM(CASE WHEN snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours') THEN exec_count ELSE 0 END) as last_24h,
                 SUM(exec_count) as last_7d
             FROM query_digest_snapshots
             WHERE digest = ?
+              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
         """, (q["digest"],))
 
         # Get index suggestion
@@ -406,11 +408,12 @@ def _extract_table_and_where_columns(digest_text: str) -> tuple[str, list[str]]:
 
 
 def _guess_schema(table: str) -> str:
-    """Try to find schema for a table from schema_snapshots."""
+    """Find the schema of a table in the latest schema snapshot."""
     row = query_single("""
         SELECT table_schema FROM schema_snapshots
-        WHERE table_name = ?
-        ORDER BY snapshot_time DESC LIMIT 1
+        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM schema_snapshots)
+          AND table_name = ?
+        LIMIT 1
     """, (table,))
     return row["table_schema"] if row else ""
 

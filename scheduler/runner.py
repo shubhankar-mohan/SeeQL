@@ -472,6 +472,25 @@ def create_scheduler() -> BackgroundScheduler:
     return scheduler
 
 
+def run_startup_tasks() -> None:
+    """Startup work shared by `seeql run` (run_scheduler) and `seeql serve`
+    (main.cmd_api): one initial collection, then abort investigations that
+    were mid-flight when the process died. Without the sweep they sit in
+    phase1/phase2/phase3 forever with no scheduler job backing them.
+    """
+    logger.info("Running initial collection...")
+    _run_fast()
+    _run_medium()
+    _run_slow()
+    logger.info("Initial collection complete.")
+
+    try:
+        from alerting.phase3 import sweep_stale_investigations
+        sweep_stale_investigations(max_age_minutes=10)
+    except Exception as e:
+        logger.warning(f"Stale-investigation sweep failed: {e}")
+
+
 def run_scheduler():
     """Start the scheduler and block until interrupted (SIGTERM/SIGINT)."""
     global _scheduler_instance
@@ -490,21 +509,7 @@ def run_scheduler():
     logger.info(f"  Medium loop: every {intervals.get('medium_loop', 300)}s")
     logger.info(f"  Slow loop:   every {intervals.get('slow_loop', 1800)}s")
 
-    # Initial run on startup
-    logger.info("Running initial collection...")
-    _run_fast()
-    _run_medium()
-    _run_slow()
-    logger.info("Initial collection complete.")
-
-    # Abort any investigations that were mid-flight when the process died —
-    # otherwise they sit in phase1/phase2/phase3 forever with no scheduler
-    # job backing them.
-    try:
-        from alerting.phase3 import sweep_stale_investigations
-        sweep_stale_investigations(max_age_minutes=10)
-    except Exception as e:
-        logger.debug(f"Skipping investigation sweep: {e}")
+    run_startup_tasks()
 
     _install_signal_handlers()
     scheduler.start()
