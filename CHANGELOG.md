@@ -6,6 +6,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+- Patched the fixable HIGH/CRITICAL CVEs published since 0.2.1: `PyJWT` →
+  2.14.0, `anyio` → 4.14.2, `certifi` → 2026.10.18, `mcp` → 1.30.0, `pyasn1` →
+  0.6.5, `urllib3` → 2.8.0. The image now also installs Debian security updates.
+
 ### Fixed
 - Retention is safe on a large backlog: deletes run in committed batches
   (`retention.batch_rows`, default 10,000) so collectors keep writing, and

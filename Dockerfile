@@ -94,6 +94,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+# Debian security updates released since the base image was last published.
+# The build args above change on every build, so this layer is never stale.
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && rm -rf /var/lib/apt/lists/*
+
 # Install the app from the pre-built wheels (offline), THEN upgrade pip +
 # setuptools last — doing it first lets the wheel install pull an older
 # setuptools back in from /wheels (a build dep), which is exactly the CVE
