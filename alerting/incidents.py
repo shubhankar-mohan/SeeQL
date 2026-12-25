@@ -61,13 +61,29 @@ def _later_timestamp(a: str, b: str) -> str:
     return a if norm_a >= norm_b else b
 
 
+# No incident window spans more than this, whatever the config says. Baseline
+# queries rely on it: the windows that contain a moment t all started at or
+# after t minus this, so they are found with a short index range instead of
+# walking every window ever recorded (thousands, kept for a year).
+MAX_WINDOW_MINUTES = 1440
+# SQLite modifier for that lookback, for the queries that exclude incident time.
+WINDOW_LOOKBACK = f"-{MAX_WINDOW_MINUTES} minutes"
+
+
 def _max_duration_minutes() -> int:
     """Cap on total incident duration. Events beyond this start a new incident."""
-    return int(
+    configured = int(
         get_config()
         .get("alerting", {})
         .get("incident_max_duration_minutes", 120)
     )
+    if configured > MAX_WINDOW_MINUTES:
+        logger.warning(
+            "alerting.incident_max_duration_minutes=%d is above the %d-minute limit; using %d",
+            configured, MAX_WINDOW_MINUTES, MAX_WINDOW_MINUTES,
+        )
+        return MAX_WINDOW_MINUTES
+    return configured
 
 
 def _resolve_quiet_minutes() -> int:
@@ -99,7 +115,7 @@ def update_windows(server_id: str) -> list[int]:
             """
             SELECT id, detected_at, metric_name, severity
             FROM anomaly_events
-            WHERE incident_id IS NULL AND server_id = ?
+            WHERE incident_id IS NULL AND +server_id = ?
             ORDER BY detected_at ASC
             """,
             (server_id,),
@@ -315,14 +331,20 @@ def resolve_returned_to_baseline(server_id: str) -> list[int]:
         ).fetchall()
 
         for row in stale:
+            # Two lookups, each on the incident_id index: this incident's own
+            # events, then events not grouped yet. As one OR'd query over
+            # datetime(detected_at) it read every event the server ever had,
+            # once per stale incident, while holding the writer lock.
             newer_event = conn.execute(
                 """
                 SELECT 1 FROM anomaly_events
-                WHERE server_id = ? AND datetime(detected_at) > datetime(?)
-                  AND (incident_id IS NULL OR incident_id = ?)
+                WHERE incident_id = ? AND detected_at > ?
+                UNION ALL
+                SELECT 1 FROM anomaly_events
+                WHERE incident_id IS NULL AND +server_id = ? AND detected_at > ?
                 LIMIT 1
                 """,
-                (server_id, row["end_time"], row["id"]),
+                (row["id"], row["end_time"], server_id, row["end_time"]),
             ).fetchone()
             if newer_event:
                 continue

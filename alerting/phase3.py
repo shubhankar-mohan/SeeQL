@@ -381,6 +381,7 @@ def _cleared_high_cpu(server_id: str, clearance: dict) -> bool:
                 """
                 SELECT value FROM gcp_metric_snapshots
                 WHERE server_id = ? AND metric_name LIKE '%cpu%'
+                  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
                 ORDER BY snapshot_time DESC LIMIT 1
                 """,
                 (server_id,),

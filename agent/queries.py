@@ -9,6 +9,8 @@ Multi-server: queries use {sid_filter} placeholder which resolves to
 The state builder passes server_id through all query calls.
 """
 
+from alerting.incidents import WINDOW_LOOKBACK
+
 # --- Current State (last N minutes) ---
 
 TOP_QUERIES_BY_TIME = """
@@ -176,6 +178,7 @@ WHERE g.variable_name = 'Threads_running'
   AND NOT EXISTS (
     SELECT 1 FROM incident_windows w
     WHERE w.server_id = g.server_id
+      AND w.start_time >= strftime('%Y-%m-%dT%H:%M:%f', g.snapshot_time, '""" + WINDOW_LOOKBACK + """')
       AND g.snapshot_time
           BETWEEN w.start_time AND w.end_time
   )
@@ -192,6 +195,7 @@ WHERE g.variable_name = 'Queries'
   AND NOT EXISTS (
     SELECT 1 FROM incident_windows w
     WHERE w.server_id = g.server_id
+      AND w.start_time >= strftime('%Y-%m-%dT%H:%M:%f', g.snapshot_time, '""" + WINDOW_LOOKBACK + """')
       AND g.snapshot_time
           BETWEEN w.start_time AND w.end_time
   )
@@ -225,7 +229,7 @@ EXPLAIN_FOR_DIGEST = """
 SELECT explain_json, captured_at
 FROM explain_captures
 WHERE digest = ?
-  AND server_id = ?
+  AND +server_id = ?
 ORDER BY captured_at DESC
 LIMIT 1
 """
@@ -245,7 +249,7 @@ SELECT * FROM (
            rows_examined, rows_sent
     FROM query_digest_snapshots
     WHERE digest = ?
-      AND server_id = ?
+      AND +server_id = ?
       AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
     ORDER BY snapshot_time DESC
     LIMIT 2000
@@ -287,6 +291,7 @@ SELECT snapshot_time, user, host, query_time_sec, lock_time_sec,
        rows_sent, rows_examined, sql_text
 FROM slow_query_log
 WHERE server_id = ?
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
   AND sql_text LIKE ?
 ORDER BY query_time_sec DESC
 LIMIT ?

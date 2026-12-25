@@ -110,6 +110,26 @@ def _retention_for(table: str, default_days: int) -> int:
     return default_days
 
 
+_RETENTION_KEYS = {"days", "batch_rows", "overrides"}
+
+
+def _warn_ignored_retention_keys(retention_cfg: dict) -> None:
+    """Per-table days written directly under `retention:` do nothing.
+
+    The shipped settings.yaml itself once had `processlist_snapshots: 7` and
+    `lock_snapshots: 30` there, so everything was quietly kept for the global
+    default. Say so instead of ignoring them silently.
+    """
+    ignored = sorted(set(retention_cfg) - _RETENTION_KEYS)
+    if ignored:
+        logger.warning(
+            "Ignoring retention keys %s: per-table days belong under retention.overrides "
+            "(keyed by table name)", ignored)
+    unknown = sorted(set(retention_cfg.get("overrides") or {}) - set(RETENTION_TABLES))
+    if unknown:
+        logger.warning("retention.overrides names unknown tables %s; they are ignored", unknown)
+
+
 def _get_db_path() -> Path:
     """Resolve the monitoring DB file path."""
     config = get_config()
@@ -280,6 +300,7 @@ def run_retention_cleanup() -> dict[str, int]:
     """
     config = get_config()
     retention_days = config.get("retention", {}).get("days", 90)
+    _warn_ignored_retention_keys(config.get("retention", {}) or {})
 
     logger.info(
         f"Running retention cleanup: default {retention_days}d "

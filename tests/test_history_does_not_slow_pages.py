@@ -6,74 +6,27 @@ collected: a COUNT(*) used as a "has any data" check, a LIKE over every
 saved EXPLAIN plan, a "last 7 days" sum with no time bound.
 
 Work is measured in SQLite VM steps, not seconds, so this is deterministic.
+Every table with a time column gets old rows, incident windows included: the
+anomaly baseline's incident lookup read all of them for every sample.
 """
 
-import sqlite3
 from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
+from tests.history_helpers import (
+    ALLOWED_EXTRA_TICKS,
+    StepCounter,
+    add_history_to_every_table,
+    count_steps,
+)
 from tests.test_time_window_index_use import _REAL_CONNECT, demo_db  # noqa: F401 (fixture)
-
-STEPS_PER_TICK = 1000
-OLD_ROWS = 20_000
-TIME_COLS = {
-    "query_digest_snapshots": "snapshot_time",
-    "global_status_snapshots": "snapshot_time",
-    "processlist_snapshots": "snapshot_time",
-    "transaction_snapshots": "snapshot_time",
-    "table_io_snapshots": "snapshot_time",
-    "wait_event_snapshots": "snapshot_time",
-    "schema_snapshots": "snapshot_time",
-    "unused_index_snapshots": "snapshot_time",
-    "redundant_index_snapshots": "snapshot_time",
-    "slow_query_log": "snapshot_time",
-    "lock_wait_snapshots": "snapshot_time",
-    "explain_captures": "captured_at",
-}
-
-
-class _StepCounter(sqlite3.Connection):
-    ticks = 0
-
-    def __init__(self, *a, **k):
-        super().__init__(*a, **k)
-        self.set_progress_handler(self._tick, STEPS_PER_TICK)
-
-    @staticmethod
-    def _tick():
-        _StepCounter.ticks += 1
-        return 0
-
-
-def _add_old_history(db):
-    """Copy existing rows to 60-100 days ago: beyond every window in use."""
-    now = datetime.now(timezone.utc).replace(tzinfo=None)
-    conn = _REAL_CONNECT(db)
-    for table, ts_col in TIME_COLS.items():
-        cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if r[1] != "id"]
-        sample = conn.execute(f"SELECT {','.join(cols)} FROM {table} LIMIT 200").fetchall()
-        if not sample:
-            continue
-        ts_i = cols.index(ts_col)
-
-        def rows():
-            for i in range(OLD_ROWS):
-                row = list(sample[i % len(sample)])
-                row[ts_i] = (now - timedelta(days=100 - 40 * i / OLD_ROWS)).isoformat()
-                yield row
-
-        conn.executemany(
-            f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})", rows())
-    conn.commit()
-    conn.close()
 
 
 @pytest.fixture
 def counted_app(demo_db, monkeypatch):  # noqa: F811
-    monkeypatch.setattr(sqlite3, "connect",
-                        lambda *a, **k: _REAL_CONNECT(*a, factory=_StepCounter, **k))
+    count_steps(monkeypatch)
     from api.app import create_app
     return demo_db, create_app()
 
@@ -85,13 +38,12 @@ def _work_per_endpoint(app, digest):
     for r in app.routes:
         if "GET" not in getattr(r, "methods", set()) or r.path.startswith(("/docs", "/redoc")):
             continue
-        path = r.path.replace("{digest}", digest)
-        if "{" in path:
-            continue
+        path = r.path.replace("{digest}", digest).replace("{investigation_id}", "1")
+        assert "{" not in path, f"no test value for a parameter of {r.path}"
         _clear_cache()
-        _StepCounter.ticks = 0
+        StepCounter.ticks = 0
         client.get(path)
-        work[path] = _StepCounter.ticks
+        work[path] = StepCounter.ticks
     return work
 
 
@@ -102,11 +54,11 @@ def test_old_history_does_not_add_work(counted_app):
     conn.close()
 
     before = _work_per_endpoint(app, digest)
-    _add_old_history(db)
+    add_history_to_every_table(db)
     after = _work_per_endpoint(app, digest)
 
-    # One full scan of OLD_ROWS rows costs well over 20k steps (20 ticks).
-    slower = {p: (before[p], after[p]) for p in before if after[p] > before[p] + 20}
+    slower = {p: (before[p], after[p]) for p in before
+              if after[p] > before[p] + ALLOWED_EXTRA_TICKS}
     assert not slower, "old history added work (k steps before, after):\n" + "\n".join(
         f"{p}: {b} -> {a}" for p, (b, a) in sorted(slower.items(), key=lambda x: -x[1][1]))
 
@@ -146,10 +98,10 @@ def test_new_fingerprints_are_only_digests_never_seen_before(demo_db):  # noqa: 
 def test_unknown_table_schema_lookup_does_not_read_history(counted_app):
     from api.remediation import _guess_schema
     db, _ = counted_app
-    _add_old_history(db)
-    _StepCounter.ticks = 0
+    add_history_to_every_table(db)
+    StepCounter.ticks = 0
     assert _guess_schema("no_such_table") == ""
-    assert _StepCounter.ticks < 20
+    assert StepCounter.ticks < ALLOWED_EXTRA_TICKS
 
 
 def test_has_data_checks_do_not_count_every_row():

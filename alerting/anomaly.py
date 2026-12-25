@@ -23,6 +23,7 @@ import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+from alerting.incidents import WINDOW_LOOKBACK
 from alerting.models import Alert, Severity
 from storage.connection import get_mon_reader
 
@@ -120,6 +121,7 @@ _EXCLUDE_INCIDENTS = """
       AND NOT EXISTS (
           SELECT 1 FROM incident_windows iw
           WHERE iw.server_id = {table}.server_id
+            AND iw.start_time >= strftime('%Y-%m-%dT%H:%M:%f', {time_col}, '""" + WINDOW_LOOKBACK + """')
             AND {time_col}
                 BETWEEN iw.start_time AND iw.end_time
       )
@@ -190,7 +192,9 @@ CROSS JOIN (
 ) avg_sub
 """
 
-# Fallback: all available data excluding last 10 minutes (for bootstrapping)
+# Fallback while history is thin (bootstrapping): everything up to 10 minutes
+# ago, but no further back than the same-hour baseline's 28 days, so a metric
+# that keeps falling back does not read its whole history every cycle.
 _BASELINE_ALL = """
 SELECT AVG(val) as mean,
        CASE WHEN COUNT(*) > 1
@@ -200,13 +204,15 @@ SELECT AVG(val) as mean,
 FROM (
     SELECT {value_col} as val
     FROM {table}
-    WHERE {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
+    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
+      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
       {extra_where}
 ) sub
 CROSS JOIN (
     SELECT AVG({value_col}) as avg_val
     FROM {table}
-    WHERE {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
+    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
+      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
       {extra_where}
 ) avg_sub
 """
@@ -283,7 +289,7 @@ METRIC_CONFIGS = {
         "current_query": """
             SELECT value as val FROM gcp_metric_snapshots
             WHERE metric_name = 'cpu_utilization'
-              AND server_id = ?
+              AND +server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
         """,
         "baseline_type": "same_hour",
@@ -305,7 +311,7 @@ METRIC_CONFIGS = {
         "current_query": """
             SELECT value as val FROM gcp_metric_snapshots
             WHERE metric_name = 'memory_utilization'
-              AND server_id = ?
+              AND +server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
         """,
         "baseline_type": "24h",
@@ -352,6 +358,8 @@ METRIC_CONFIGS = {
                   AND NOT EXISTS (
                       SELECT 1 FROM incident_windows iw
                       WHERE iw.server_id = lock_wait_snapshots.server_id
+                        AND iw.start_time >= strftime('%Y-%m-%dT%H:%M:%f',
+                            lock_wait_snapshots.snapshot_time, '""" + WINDOW_LOOKBACK + """')
                         AND lock_wait_snapshots.snapshot_time
                             BETWEEN iw.start_time AND iw.end_time
                   )
@@ -367,6 +375,8 @@ METRIC_CONFIGS = {
                       AND NOT EXISTS (
                           SELECT 1 FROM incident_windows iw
                           WHERE iw.server_id = lock_wait_snapshots.server_id
+                            AND iw.start_time >= strftime('%Y-%m-%dT%H:%M:%f',
+                                lock_wait_snapshots.snapshot_time, '""" + WINDOW_LOOKBACK + """')
                             AND lock_wait_snapshots.snapshot_time
                                 BETWEEN iw.start_time AND iw.end_time
                       )
@@ -432,6 +442,8 @@ METRIC_CONFIGS = {
                   AND NOT EXISTS (
                       SELECT 1 FROM incident_windows iw
                       WHERE iw.server_id = reads.server_id
+                        AND iw.start_time >= strftime('%Y-%m-%dT%H:%M:%f',
+                            reads.snapshot_time, '""" + WINDOW_LOOKBACK + """')
                         AND reads.snapshot_time
                             BETWEEN iw.start_time AND iw.end_time
                   )

@@ -66,11 +66,11 @@ slow_loop:
 retention:
   days: 90                      # Global default retention
   batch_rows: 10000             # Rows per committed DELETE batch; the writer lock is released between batches
-  metric_snapshots: 90
-  query_digests: 90
-  schema_snapshots: 180
-  lock_snapshots: 30
-  processlist_snapshots: 7    # Very high volume, keep shorter
+  # Per-table days go under `overrides`, keyed by table name; anything else
+  # under `retention:` is ignored (and logged). Example:
+  # overrides:
+  #   processlist_snapshots: 7    # very high volume, keep shorter
+  #   lock_wait_snapshots: 30
 
 # --- Schemas to Exclude from Monitoring ---
 excluded_schemas:

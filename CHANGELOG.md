@@ -20,11 +20,32 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Dashboard, API, agent and alert queries no longer read the whole history:
   time windows use the time indexes, and "has data" checks stop at the first row.
 - The "7 day" execution count on `/dashboard/todo` summed all history.
+- Anomaly baselines looked up every incident window ever recorded for each
+  sample they read, so the dashboard, health bar, anomalies API, state report
+  and alert cycle slowed as incidents accumulated. The lookup now covers
+  windows that started in the day before the sample.
+- Resolving quiet incidents read every anomaly event once per open incident
+  while holding the writer lock. It now uses the `incident_id` index.
+- Agent tools, MCP tools and the missing-index correlator no longer walk a
+  server's whole history to find a digest's latest EXPLAIN, digest text or
+  30-day trend.
+- Table Hotspots on `/dashboard/todo` showed one line summing every table.
+- `config/settings.yaml` had per-table retention keys directly under
+  `retention:`, where nothing reads them. They are removed; retention now logs
+  any such key and points to `retention.overrides`.
 
 ### Changed
 - `/api/v1/schemas` lists schemas and tables from the latest snapshots only.
 - Query detail totals cover the last 30 days. Full-scan index suggestions use
   query plans captured in the last 24 hours.
+- `search_slow_log` (agent) and `seeql_search_slow_log` (MCP) search the last
+  `hours` of the slow log: default 24, at most 168.
+- `seeql_list_unused_indexes`, `seeql_list_redundant_indexes` and the
+  missing-index correlator report the latest snapshot, not every index ever
+  seen unused or redundant.
+- The anomaly baseline's bootstrap fallback reads at most 28 days.
+- A phase-3 high-CPU check ignores CPU readings older than 15 minutes.
+- `alerting.incident_max_duration_minutes` is capped at 1440.
 
 ## [0.2.1] — 2026-09-04
 

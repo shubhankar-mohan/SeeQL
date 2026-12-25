@@ -288,7 +288,7 @@ def _build_incidents(conn, server_id: str) -> list[dict]:
             FROM incident_windows
             WHERE server_id = ?
               AND status != 'resolved'
-              AND datetime(start_time) >= datetime('now', '-24 hours')
+              AND start_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
             ORDER BY start_time ASC
             """,
             (server_id,),

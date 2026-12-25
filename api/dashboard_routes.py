@@ -616,6 +616,7 @@ def dashboard_todo(request: Request, server: str = None):
                SUM(total_io_sec) as io_sec
         FROM table_io_snapshots
         WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM table_io_snapshots)
+        GROUP BY object_schema, table_name
         ORDER BY SUM(total_io_sec) DESC LIMIT 5
     """)
     if table_io:

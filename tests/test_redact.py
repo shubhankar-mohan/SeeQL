@@ -261,12 +261,13 @@ class TestSearchSlowLog:
 
     @staticmethod
     def _seed(conn, sql_text):
+        # Recent: the search only covers the last `hours` (default 24).
         conn.execute(
             "INSERT INTO slow_query_log "
             "(snapshot_time, server_id, user, host, query_time_sec, lock_time_sec, "
             " rows_sent, rows_examined, sql_text) "
-            "VALUES ('2026-07-01T00:00:00', 'default', 'app', '10.0.0.1', "
-            " 2.5, 0.1, 1, 500, ?)",
+            "VALUES (strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour'), 'default', 'app', "
+            " '10.0.0.1', 2.5, 0.1, 1, 500, ?)",
             (sql_text,),
         )
         conn.commit()

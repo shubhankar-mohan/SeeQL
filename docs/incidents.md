@@ -26,8 +26,8 @@ medium loop  ──►  anomaly_detection  ──►  anomaly_events table
    - Anomalies within `incident_gap_minutes` (default 15) of the last
      event extend an open window.
    - Gaps larger than that start a new window.
-   - Windows longer than `incident_max_duration_minutes` (default 120)
-     are force-closed to prevent runaway.
+   - Windows longer than `incident_max_duration_minutes` (default 120,
+     at most 1440) are force-closed to prevent runaway.
 4. New incidents notify Slack; extensions do not.
 
 Tuning lives in `alerting`:

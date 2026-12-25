@@ -234,7 +234,7 @@ alerting:
   enabled: false
   default_cooldown_minutes: 15
   incident_gap_minutes: 15            # Anomaly-to-incident window clustering
-  incident_max_duration_minutes: 120
+  incident_max_duration_minutes: 120   # at most 1440; baselines rely on that bound
   channels:
     slack:
       enabled: false

@@ -123,15 +123,19 @@ def _list_unused_indexes_impl(server: str | None, limit: int) -> list[dict]:
     from storage.connection import get_mon_reader
     sid = server or _default_server()
     sql = """
-        SELECT object_schema, table_name, index_name, MAX(snapshot_time) AS last_seen
+        SELECT object_schema, table_name, index_name, snapshot_time AS last_seen
         FROM unused_index_snapshots
         WHERE server_id = ?
-        GROUP BY object_schema, table_name, index_name
-        ORDER BY last_seen DESC
+          AND snapshot_time = (SELECT MAX(snapshot_time) FROM unused_index_snapshots
+                               WHERE server_id = ?)
+        ORDER BY object_schema, table_name, index_name
         LIMIT ?
     """
+    # Latest snapshot only, as the dashboard and /metrics read it: each
+    # collection stores the full current list. Grouping every snapshot ever
+    # taken read millions of rows and listed indexes that are in use again.
     with get_mon_reader() as conn:
-        rows = conn.execute(sql, (sid, max(1, min(limit, 500)))).fetchall()
+        rows = conn.execute(sql, (sid, sid, max(1, min(limit, 500)))).fetchall()
         return [dict(r) for r in rows]
 
 
@@ -142,15 +146,17 @@ def _list_redundant_indexes_impl(server: str | None, limit: int) -> list[dict]:
         SELECT table_schema, table_name, redundant_index_name,
                redundant_index_columns, dominant_index_name,
                dominant_index_columns, sql_drop_index,
-               MAX(snapshot_time) AS last_seen
+               snapshot_time AS last_seen
         FROM redundant_index_snapshots
         WHERE server_id = ?
-        GROUP BY table_schema, table_name, redundant_index_name
-        ORDER BY last_seen DESC
+          AND snapshot_time = (SELECT MAX(snapshot_time) FROM redundant_index_snapshots
+                               WHERE server_id = ?)
+        ORDER BY table_schema, table_name, redundant_index_name
         LIMIT ?
     """
+    # Latest snapshot only, as in _list_unused_indexes_impl.
     with get_mon_reader() as conn:
-        rows = conn.execute(sql, (sid, max(1, min(limit, 500)))).fetchall()
+        rows = conn.execute(sql, (sid, sid, max(1, min(limit, 500)))).fetchall()
         return [dict(r) for r in rows]
 
 

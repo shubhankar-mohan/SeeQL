@@ -357,7 +357,8 @@ TOOL_DEFINITIONS = [
             "entries contain REAL SQL with actual values — useful for seeing exact "
             "WHERE clause values, understanding query patterns, and identifying which "
             "users/hosts generate problematic queries. Returns the slowest matching "
-            "entries with timing, user, host, and full SQL text."
+            "entries from the last `hours` (default 24, at most 168) with timing, "
+            "user, host, and full SQL text."
         ),
         "input_schema": {
             "type": "object",
@@ -370,6 +371,11 @@ TOOL_DEFINITIONS = [
                     "type": "integer",
                     "description": "Max results to return (default 10)",
                     "default": 10,
+                },
+                "hours": {
+                    "type": "integer",
+                    "description": "How far back to search, in hours (default 24, max 168)",
+                    "default": 24,
                 },
             },
             "required": ["keyword"],
@@ -493,7 +499,7 @@ def _tool_run_explain(input_data: dict) -> dict:
         # Get query text — prefer query_sample_text (real SQL) over digest_text (parameterized)
         digest_row = conn.execute(
             "SELECT digest_text, query_sample_text, schema_name FROM query_digest_snapshots "
-            "WHERE digest = ? AND server_id = ? ORDER BY snapshot_time DESC LIMIT 1",
+            "WHERE digest = ? AND +server_id = ? ORDER BY snapshot_time DESC LIMIT 1",
             (digest, sid)
         ).fetchone()
 
@@ -971,17 +977,21 @@ def _tool_search_slow_log(input_data: dict) -> dict:
     # Clamp to [1, 50] -- an unclamped LLM-supplied limit (P1-14) would
     # otherwise pull an unbounded number of full slow-log rows into context.
     limit = max(1, min(int(input_data.get("limit", 10)), 50))
+    # A substring match can't use an index, so bound the rows it reads: the
+    # log keeps ~20k entries a day on a busy server and 90 days of them.
+    hours = max(1, min(int(input_data.get("hours", 24)), 168))
     sid = _resolve_server_id()
 
     with get_mon_reader() as conn:
         rows = conn.execute(
             Q.SEARCH_SLOW_LOG,
-            (sid, f"%{keyword}%", limit),
+            (sid, f"-{hours} hours", f"%{keyword}%", limit),
         ).fetchall()
 
     return {
         "match_count": len(rows),
         "keyword": keyword,
+        "hours": hours,
         "entries": [
             {
                 "time": r["snapshot_time"],

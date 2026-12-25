@@ -142,11 +142,11 @@ mcp:
 | `seeql_top_queries` | Top-N digests by total_time / avg / ratio / rows. |
 | `seeql_get_query_history` | Per-digest trend + latest cached EXPLAIN. |
 | `seeql_run_explain` | Cached EXPLAIN for a digest. |
-| `seeql_search_slow_log` | Keyword search in slow query log. |
+| `seeql_search_slow_log` | Keyword search in the slow query log over the last `hours` (default 24, max 168). |
 | `seeql_find_missing_index_candidates` | Missing-index correlator. |
 | `seeql_get_table_schema` | Cached DDL with live fallback. |
-| `seeql_list_unused_indexes` | `sys.schema_unused_indexes` snapshot. |
-| `seeql_list_redundant_indexes` | `sys.schema_redundant_indexes` snapshot. |
+| `seeql_list_unused_indexes` | Latest `sys.schema_unused_indexes` snapshot. |
+| `seeql_list_redundant_indexes` | Latest `sys.schema_redundant_indexes` snapshot. |
 | `seeql_get_recent_ddl_changes` | DDL history for correlation. |
 | `seeql_get_lock_graph` | Recent lock + txn snapshot. |
 | `seeql_get_recent_analyses` | Agent's prior findings (check this first). |

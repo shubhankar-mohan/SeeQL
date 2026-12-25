@@ -311,7 +311,7 @@ def _fetch_latest_digest_stats(
                full_scans, no_index_used, avg_time_sec,
                snapshot_time
         FROM query_digest_snapshots
-        WHERE server_id = ?
+        WHERE +server_id = ?
           AND digest = ?
           AND snapshot_time BETWEEN ? AND ?
         ORDER BY snapshot_time DESC
@@ -328,7 +328,7 @@ def _fetch_latest_digest_stats(
                    full_scans, no_index_used, avg_time_sec,
                    snapshot_time
             FROM query_digest_snapshots
-            WHERE server_id = ? AND digest = ?
+            WHERE +server_id = ? AND digest = ?
             ORDER BY snapshot_time DESC
             LIMIT 1
             """,
@@ -342,7 +342,7 @@ def _fetch_latest_explain(conn, server_id: str, digest: str) -> dict | None:
         """
         SELECT captured_at, schema_name, explain_json
         FROM explain_captures
-        WHERE server_id = ? AND digest = ?
+        WHERE +server_id = ? AND digest = ?
         ORDER BY captured_at DESC
         LIMIT 1
         """,
@@ -527,20 +527,19 @@ def _identify_dropped_index(recent_ddl: list[dict]) -> str | None:
 def _fetch_unused_indexes(
     conn, server_id: str, schema_name: str | None, table_name: str
 ) -> list[dict]:
-    sql = """
+    # Latest snapshot only: each collection stores the full current list under
+    # one snapshot_time. Reading older ones walked every snapshot ever taken
+    # whenever the table had no unused index.
+    schema_filter = "AND object_schema = ?" if schema_name else ""
+    sql = f"""
         SELECT index_name, snapshot_time
         FROM unused_index_snapshots
-        WHERE server_id = ? AND table_name = ?
-        ORDER BY snapshot_time DESC
+        WHERE server_id = ? {schema_filter} AND table_name = ?
+          AND snapshot_time = (SELECT MAX(snapshot_time) FROM unused_index_snapshots
+                               WHERE server_id = ?)
         LIMIT 10
     """
-    params = [server_id, table_name]
-    if schema_name:
-        sql = sql.replace(
-            "WHERE server_id = ?",
-            "WHERE server_id = ? AND object_schema = ?",
-        )
-        params = [server_id, schema_name, table_name]
+    params = [server_id, *([schema_name] if schema_name else []), table_name, server_id]
     rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 
@@ -548,21 +547,18 @@ def _fetch_unused_indexes(
 def _fetch_redundant_indexes(
     conn, server_id: str, schema_name: str | None, table_name: str
 ) -> list[dict]:
-    sql = """
+    # Latest snapshot only, as in _fetch_unused_indexes.
+    schema_filter = "AND table_schema = ?" if schema_name else ""
+    sql = f"""
         SELECT redundant_index_name, redundant_index_columns,
                dominant_index_name, sql_drop_index, snapshot_time
         FROM redundant_index_snapshots
-        WHERE server_id = ? AND table_name = ?
-        ORDER BY snapshot_time DESC
+        WHERE server_id = ? {schema_filter} AND table_name = ?
+          AND snapshot_time = (SELECT MAX(snapshot_time) FROM redundant_index_snapshots
+                               WHERE server_id = ?)
         LIMIT 10
     """
-    params = [server_id, table_name]
-    if schema_name:
-        sql = sql.replace(
-            "WHERE server_id = ?",
-            "WHERE server_id = ? AND table_schema = ?",
-        )
-        params = [server_id, schema_name, table_name]
+    params = [server_id, *([schema_name] if schema_name else []), table_name, server_id]
     rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 

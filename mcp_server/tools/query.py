@@ -76,7 +76,8 @@ def register(mcp, safety: MCPSafety) -> None:
         name="seeql_search_slow_log",
         description=(
             "Keyword-search the slow query log (populated by GCP Cloud "
-            "Logging). Returns query_time_sec, lock_time_sec, rows "
+            "Logging) over the last `hours` (default 24, max 168). "
+            "Returns query_time_sec, lock_time_sec, rows "
             "examined/sent, and the matched SQL statement — with literal "
             "values (strings, numbers) masked by default "
             "(agent.redact_sql_literals). Structure and keywords survive, "
@@ -84,11 +85,11 @@ def register(mcp, safety: MCPSafety) -> None:
             "just not raw parameter values."
         ),
     )
-    def search_slow_log_tool(keyword: str, limit: int = 10) -> dict:
-        def _impl(keyword=keyword, limit=limit):
-            return _search_slow_log_impl(keyword, limit)
+    def search_slow_log_tool(keyword: str, limit: int = 10, hours: int = 24) -> dict:
+        def _impl(keyword=keyword, limit=limit, hours=hours):
+            return _search_slow_log_impl(keyword, limit, hours)
         return wrap_tool(safety, "seeql_search_slow_log", _impl)(
-            keyword=keyword, limit=limit,
+            keyword=keyword, limit=limit, hours=hours,
         )
 
     @mcp.tool(
@@ -178,11 +179,12 @@ def _run_explain_impl(digest: str) -> dict:
     return _tool_run_explain({"digest": digest})
 
 
-def _search_slow_log_impl(keyword: str, limit: int) -> dict:
+def _search_slow_log_impl(keyword: str, limit: int, hours: int = 24) -> dict:
     from agent.tools import _tool_search_slow_log
     return _tool_search_slow_log({
         "keyword": keyword,
         "limit": max(1, min(limit, 50)),
+        "hours": hours,
     })
 
 
