@@ -117,6 +117,11 @@ agent:
   # Snapshot tools (local SQLite) are never capped by this.
   live_tool_cap: 6                  # max live-MySQL tool calls per analysis
   explain_cap: 3                    # max EXPLAIN-against-prod calls per analysis
+  # Most tool output (characters, ~4 per token) one analysis may put into its
+  # conversation, snapshot tools included. Every round re-sends earlier
+  # results, so this bounds request size. Once spent, tools return "budget
+  # exhausted" and the model writes its answer. Applies to every backend.
+  tool_result_budget_chars: 100000
   schedule_seconds: 900             # 15 minutes
   skip_quiet: true                  # Skip analysis when nothing interesting is happening
   # A new incident window triggers an LLM "incident" analysis. At most one per

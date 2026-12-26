@@ -10,7 +10,8 @@ would not produce fails here.
 
 Covered per backend: the system prompt that reaches the model (the per-server
 default and an explicit one), a tool call and its result making the round
-trip, and the 16 KB per-result cap.
+trip, the 16 KB per-result cap, and the per-run budget on cumulative tool
+output (agent.tool_result_budget_chars).
 """
 
 import json
@@ -335,3 +336,88 @@ def test_each_tool_result_is_capped_at_16kb(backend):
     assert isinstance(payload, str)  # cut mid-JSON, so passed on as text
     assert PER_RESULT_CAP < len(payload) <= PER_RESULT_CAP + 100
     assert "truncated" in payload[PER_RESULT_CAP:]
+
+
+# ---------------------------------------------------------------------------
+# Per-run budget on cumulative tool output
+# ---------------------------------------------------------------------------
+
+def _always_search(request, n):
+    return [(f"call-{n}", "search_slow_log", {"keyword": "orders", "limit": 50, "hours": 24})]
+
+
+def test_tool_result_budget_ends_the_loop(backend):
+    """A model that keeps asking for 16 KB results used to grow every request
+    until max_tool_rounds. With a budget, the result that crosses it is cut
+    to what is left, and the loop goes straight to a final answer with tools
+    disabled."""
+    _use_backend(tool_result_budget_chars=20_000)
+    backend.script._tool_calls = _always_search
+
+    result = llm_agent.run_llm_analysis("look", analysis_type="replay", server_id="default")
+
+    # Two tool rounds, then one final request with tools disabled.
+    assert len(backend.script.requests) == 3
+    assert result["tool_calls"] == 2
+    assert result["text"] == FINAL_TEXT
+    sent = backend.tool_results_of(backend.script.requests[-1])
+    assert len(sent) == 2
+    total = sum(_result_size(payload) for _, payload in sent)
+    assert total <= 20_000 + 200
+    last = sent[-1][1]
+    assert "budget" in (last if isinstance(last, str) else json.dumps(last))
+
+
+def test_without_a_budget_the_same_model_runs_to_max_rounds(backend):
+    """Control for the test above: the default budget is large enough that a
+    few full-size results pass untouched."""
+    _use_backend(max_tool_rounds=3)
+    backend.script._tool_calls = _always_search
+
+    result = llm_agent.run_llm_analysis("look", analysis_type="replay", server_id="default")
+
+    assert len(backend.script.requests) == 4  # 3 tool rounds + finalize
+    assert result["tool_calls"] == 3
+    sent = backend.tool_results_of(backend.script.requests[-1])
+    assert all("budget" not in (p if isinstance(p, str) else json.dumps(p)) for _, p in sent)
+
+
+def test_calls_after_the_budget_is_spent_are_not_executed(backend, monkeypatch):
+    """Parallel calls in the round that spends the budget get the short
+    'budget exhausted' result instead of running."""
+    _use_backend(tool_result_budget_chars=20_000)
+    backend.script._tool_calls = lambda request, n: [
+        (f"call-{n}-{k}", "search_slow_log", {"keyword": "orders", "limit": 50, "hours": 24})
+        for k in range(3)
+    ]
+    executed = []
+    real_execute = llm_agent.execute_tool
+
+    def _counting(name, args):
+        executed.append(name)
+        return real_execute(name, args)
+
+    monkeypatch.setattr(llm_agent, "execute_tool", _counting)
+
+    result = llm_agent.run_llm_analysis("look", analysis_type="replay", server_id="default")
+
+    assert len(executed) == 2          # the third call never ran
+    assert result["tool_calls"] == 3
+    assert len(backend.script.requests) == 2  # one tool round, then finalize
+    sent = backend.tool_results_of(backend.script.requests[-1])
+    third = sent[2][1]
+    third = third if isinstance(third, dict) else json.loads(third)
+    assert third["budget_exhausted"] is True
+    assert "conclude" in third["error"]
+
+
+@pytest.mark.parametrize("value", [None, 0, -5, "lots"])
+def test_bad_budget_setting_falls_back_to_the_default(llm_db, value):
+    _use_backend(tool_result_budget_chars=value)
+    assert llm_agent._tool_result_budget_chars() == llm_agent.DEFAULT_TOOL_RESULT_BUDGET_CHARS
+
+
+def test_budget_setting_is_read_from_config(llm_db):
+    _use_backend(tool_result_budget_chars=5000)
+    assert llm_agent._tool_result_budget_chars() == 5000
+    assert llm_agent._tool_result_budget_chars(1234) == 1234

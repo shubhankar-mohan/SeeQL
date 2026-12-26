@@ -135,6 +135,7 @@ Structure:
 |---------|---------|--------|
 | `agent.max_tokens` | 8192 | Response length cap |
 | `agent.max_tool_rounds` | 10 | Max tool-call rounds per analysis |
+| `agent.tool_result_budget_chars` | 100000 | Most tool output (characters) one analysis may receive; once spent, tools answer "budget exhausted" and the model writes its answer |
 | `agent.schedule_seconds` | 900 | 15 min — routine cadence |
 | `agent.skip_quiet` | true | Skip cycles with no interesting signal |
 | `state_builder.trend_threshold` | 0.2 | 20 % change = up/down vs stable |
