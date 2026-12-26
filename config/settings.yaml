@@ -259,7 +259,7 @@ webhooks:
 
 # --- Root-cause Investigator (3-phase orchestrator invoked by webhooks) ---
 investigator:
-  enabled: true
+  enabled: true                       # false: POST /webhooks/* answers 503
   max_concurrent_per_server: 2        # Open investigations per server; more get 429
   phase2_max_tool_rounds: 8
   phase2_live_tool_cap: 10            # live-MySQL tool calls allowed in Phase 2

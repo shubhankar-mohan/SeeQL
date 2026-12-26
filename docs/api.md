@@ -175,7 +175,10 @@ investigation instead of creating a new one:
 
 Errors: `401` bad signature, `404` webhooks/provider disabled or unknown
 provider, `422` the alert names no monitored server, `429` rate-limited or
-too many concurrent investigations for the server.
+too many concurrent investigations for the server, `503` the provider has
+no secret configured or `investigator.enabled` is `false` (the alert is
+not stored; `seeql investigations trigger` and the MCP trigger tool still
+work).
 
 **Rate limits.** Two token buckets guard the endpoint:
 `webhooks.ip_rate_limit_per_minute` (default 240) per client IP, checked
