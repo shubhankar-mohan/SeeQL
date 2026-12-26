@@ -5,12 +5,13 @@ Groups rows in `anomaly_events` into `incident_windows` using gap-based
 clustering with a max-duration cap:
 
 1. Query ungrouped events (incident_id IS NULL) for a server, ordered by time.
-2. For each event, find the most recent OPEN incident for this server (status
-   'detected' or 'analyzed' — i.e. not yet 'resolved') whose `end_time` is
-   within `incident_gap_minutes` of the event AND whose total duration is
-   under `incident_max_duration_minutes`.
-3. If found, extend that incident (push end_time, merge metric, bump count,
-   upgrade severity). Otherwise create a new one.
+2. For each event, find the nearest OPEN incident for this server (status
+   'detected' or 'analyzed' — i.e. not yet 'resolved') whose span widened by
+   `incident_gap_minutes` on both sides contains the event AND whose total
+   duration, with the event added, stays under
+   `incident_max_duration_minutes`.
+3. If found, extend that incident (widen start/end, merge metric, bump
+   count, upgrade severity). Otherwise create a new one.
 4. Set `incident_id` on the event.
 
 All writes happen inside a single connection so `event_count` and
@@ -59,6 +60,12 @@ def _later_timestamp(a: str, b: str) -> str:
     norm_a = a.replace("T", " ")
     norm_b = b.replace("T", " ")
     return a if norm_a >= norm_b else b
+
+
+def _earlier_timestamp(a: str, b: str) -> str:
+    """Mirror of _later_timestamp: whichever of two timestamps is earlier,
+    returned in its original format."""
+    return a if a.replace("T", " ") <= b.replace("T", " ") else b
 
 
 # No incident window spans more than this, whatever the config says. Baseline
@@ -144,7 +151,7 @@ def _attach_or_create(
         (incident_id, was_created) — `was_created` is True when a new window
         was created for this event.
     """
-    # Find the most recent open incident that:
+    # Find the nearest open incident that:
     #   - belongs to this server
     #   - is still "open" — status 'detected' (not yet analyzed) OR 'analyzed'
     #     (an LLM analysis already fired for it, e.g. via the scheduler's
@@ -153,26 +160,39 @@ def _attach_or_create(
     #     mark it 'resolved'). Excluding 'analyzed' here would fragment a
     #     single ongoing incident into a new row every cycle it gets
     #     synchronously analyzed — see E1.
-    #   - has end_time within gap_min of our event's detected_at (the event is
-    #     not too far after the last event in the incident)
-    #   - total span start→end is under the max duration cap
+    #   - has [start_time - gap, end_time + gap] containing the event. Both
+    #     sides matter: checking only the end let a backlog event from hours
+    #     before a window's start join it (the old duration test,
+    #     event - start < max, is also true when negative).
+    #   - would still span less than the max duration with the event added
+    # Nearest window first (0 when the event falls inside it), then the most
+    # recent. The start_time lower bound is implied by the duration test
+    # (no window spans more than MAX_WINDOW_MINUTES) and keeps the lookup
+    # on the (server_id, start_time) index.
+    ev = event["detected_at"]
     row = conn.execute(
         """
         SELECT id, start_time, end_time, severity, involved_metrics, event_count
         FROM incident_windows
         WHERE server_id = ?
           AND status IN ('detected', 'analyzed')
+          AND start_time >= strftime('%Y-%m-%dT%H:%M:%f', ?, ?)
           AND datetime(end_time) >= datetime(?, ?)
-          AND (julianday(?) - julianday(start_time)) * 1440.0 < ?
-        ORDER BY end_time DESC
+          AND datetime(start_time) <= datetime(?, ?)
+          AND (MAX(julianday(end_time), julianday(?))
+               - MIN(julianday(start_time), julianday(?))) * 1440.0 < ?
+        ORDER BY MAX(julianday(start_time) - julianday(?),
+                     julianday(?) - julianday(end_time), 0.0) ASC,
+                 end_time DESC
         LIMIT 1
         """,
         (
             server_id,
-            event["detected_at"],
-            f"-{gap_min} minutes",
-            event["detected_at"],
-            max_dur_min,
+            ev, WINDOW_LOOKBACK,
+            ev, f"-{gap_min} minutes",
+            ev, f"+{gap_min} minutes",
+            ev, ev, max_dur_min,
+            ev, ev,
         ),
     ).fetchone()
 
@@ -193,17 +213,22 @@ def _attach_or_create(
         # extend the incident without moving end_time BACKWARDS. Compare in
         # Python and keep whichever of the two is later.
         new_end_time = _later_timestamp(row["end_time"], event["detected_at"])
+        # An event up to gap_min before the window's start joins it too; the
+        # window's bounds must then cover it (baseline exclusion and replay
+        # read [start_time, end_time]).
+        new_start_time = _earlier_timestamp(row["start_time"], event["detected_at"])
 
         conn.execute(
             """
             UPDATE incident_windows
-            SET end_time = ?,
+            SET start_time = ?,
+                end_time = ?,
                 severity = ?,
                 involved_metrics = ?,
                 event_count = event_count + 1
             WHERE id = ?
             """,
-            (new_end_time, new_severity, json.dumps(metrics), row["id"]),
+            (new_start_time, new_end_time, new_severity, json.dumps(metrics), row["id"]),
         )
         incident_id = row["id"]
         created = False

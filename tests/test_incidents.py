@@ -306,3 +306,55 @@ class TestIncidentWindowing:
         incidents_after = _incidents(incident_db)
         assert len(incidents_before) == len(incidents_after)
         assert incidents_before[0]["event_count"] == incidents_after[0]["event_count"]
+
+
+class TestBackdatedEvents:
+    """An event only joins a window whose [start - gap, end + gap] contains
+    it. The candidate query used to check only `end >= event - gap` and
+    `event - start < max`, and the second is also true when negative, so an
+    orphan from hours earlier joined whatever window was open most recently
+    -- on a deploy-day DB 120 orphans (09:25-19:16) all joined a window
+    that started at 19:18, taking it from 12 events and 1 metric to 132
+    events and 8 metrics."""
+
+    def test_orphans_from_hours_earlier_do_not_join_a_later_window(self, incident_db):
+        persist([_make_result(5, "threads_running", "critical")])
+        update_windows("default")
+        recent = _incidents(incident_db)[0]
+
+        # Ungrouped backlog from 5h to 4h ago, a different metric.
+        persist([_make_result(m, "qps") for m in range(300, 239, -10)])
+        update_windows("default")
+
+        rows = {r["id"]: r for r in _incidents(incident_db)}
+        assert rows[recent["id"]]["event_count"] == 1
+        assert json.loads(rows[recent["id"]]["involved_metrics"]) == ["threads_running"]
+        assert rows[recent["id"]]["start_time"] == recent["start_time"]
+        backlog = [r for i, r in rows.items() if i != recent["id"]]
+        assert len(backlog) == 1 and backlog[0]["event_count"] == 7
+        assert json.loads(backlog[0]["involved_metrics"]) == ["qps"]
+
+    def test_event_just_before_a_window_joins_it_and_moves_its_start(self, incident_db):
+        persist([_make_result(5, "threads_running")])
+        update_windows("default")
+        persist([_make_result(12, "qps")])  # 7 min before the window, inside the gap
+        update_windows("default")
+
+        rows = _incidents(incident_db)
+        assert len(rows) == 1
+        assert rows[0]["event_count"] == 2
+        conn = sqlite3.connect(str(incident_db))
+        first = conn.execute("SELECT MIN(detected_at) FROM anomaly_events").fetchone()[0]
+        conn.close()
+        assert rows[0]["start_time"] == first
+
+    def test_joining_from_before_respects_the_max_duration(self, incident_db):
+        # A window spanning 110 -> 3 minutes ago (107 min, max is 120).
+        persist([_make_result(m, "threads_running") for m in range(110, 4, -10)] +
+                [_make_result(3, "threads_running")])
+        update_windows("default")
+        assert len(_incidents(incident_db)) == 1
+        # 14 min before its start: inside the gap, but the span would be 121.
+        persist([_make_result(124, "threads_running")])
+        update_windows("default")
+        assert len(_incidents(incident_db)) == 2
