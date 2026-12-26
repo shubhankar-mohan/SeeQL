@@ -171,3 +171,57 @@ class TestLiveTools:
             assert isinstance(res, dict)
             assert res.get("rejected_by") == "mcp_safety"
             assert "allowed_servers" in res["error"]
+
+
+class TestSchemaTableArguments:
+    """seeql_get_index_stats / seeql_get_table_status passed
+    {"schema", "table"} to handlers that read input_data["schema_name"] /
+    ["table_name"], so every call failed with KeyError: 'schema_name'."""
+
+    def _server(self, monkeypatch, rows):
+        import mcp_server.tools.live as lmod
+        monkeypatch.setattr(lmod, "_default_server", lambda: "prod")
+        from agent import tools as agent_tools
+        seen = []
+
+        def _conn(server_id=None):
+            seen.append(server_id)
+            return _mock_prod_cursor(rows)
+
+        monkeypatch.setattr(agent_tools, "get_prod_connection", _conn)
+        from mcp_server.safety import MCPSafety
+        from mcp_server.server import create_server
+        return create_server(safety=MCPSafety(live_calls_per_session=10, tools_per_minute=100)), seen
+
+    def test_index_stats(self, mon_db, monkeypatch):
+        _, db_path = mon_db
+        with _config_for(db_path):
+            mcp, seen = self._server(monkeypatch, [
+                {"index_name": "PRIMARY", "columns": "id", "non_unique": 0,
+                 "index_type": "BTREE", "cardinality": 10, "read_count": 5, "write_count": 1},
+            ])
+            res = _call(mcp, "seeql_get_index_stats", {"schema": "shop", "table": "orders"})
+        assert "error" not in res, res
+        assert res["schema"] == "shop" and res["table"] == "orders"
+        assert res["indexes"][0]["index_name"] == "PRIMARY"
+        assert seen and set(seen) == {"prod"}
+
+    def test_table_status(self, mon_db, monkeypatch):
+        _, db_path = mon_db
+        with _config_for(db_path):
+            mcp, _ = self._server(monkeypatch, [
+                {"row_count": 100, "data_mb": 9.0, "index_mb": 1.0, "free_mb": 1.0,
+                 "engine": "InnoDB"},
+            ])
+            res = _call(mcp, "seeql_get_table_status", {"schema": "shop", "table": "orders"})
+        assert "error" not in res, res
+        assert res["row_count"] == 100
+        assert res["fragmentation_pct"] == 10.0
+
+    def test_invalid_identifier_rejected_before_prod(self, mon_db, monkeypatch):
+        _, db_path = mon_db
+        with _config_for(db_path):
+            mcp, seen = self._server(monkeypatch, [])
+            res = _call(mcp, "seeql_get_index_stats", {"schema": "shop", "table": "<b>x</b>"})
+        assert "Invalid identifier" in res["error"]
+        assert seen == []
