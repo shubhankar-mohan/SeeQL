@@ -55,7 +55,7 @@ def trigger(mon_db, monkeypatch):
     _, db_path = mon_db
     prev = config_module._config
 
-    def configure(cap=CAP, allowed_servers=None):
+    def configure(cap=CAP, allowed_servers=None, investigator_enabled=None):
         mcp_cfg = {"action_tools_enabled": True, "allow_trigger": True}
         if allowed_servers is not None:
             mcp_cfg["allowed_servers"] = allowed_servers
@@ -65,6 +65,8 @@ def trigger(mon_db, monkeypatch):
             "investigator": {"max_concurrent_per_server": cap},
             "mcp": mcp_cfg,
         }
+        if investigator_enabled is not None:
+            config_module._config["investigator"]["enabled"] = investigator_enabled
         reset_connections()
         monkeypatch.setattr(server_registry, "_registry", None)
 
@@ -201,3 +203,23 @@ def test_cap_is_read_from_config(trigger):
     trigger.configure(cap=1)
     assert trigger(server="db-main")["status"] == "accepted"
     assert trigger(server="db-main").get("rejected_by") == "mcp_safety"
+
+
+# ---------------------------------------------------------------------------
+# investigator.enabled
+# ---------------------------------------------------------------------------
+
+def test_investigator_off_refuses_the_trigger(trigger):
+    """Webhooks answer 503 when the investigator is off; the MCP trigger
+    must not be a way around that."""
+    trigger.configure(investigator_enabled=False)
+    res = trigger(server="db-main")
+    assert res.get("rejected_by") == "mcp_safety", res
+    assert "investigator" in res["error"] and "disabled" in res["error"]
+    assert _counts() == (0, 0)
+    assert trigger.enqueued == []
+
+
+def test_investigator_on_or_unset_accepts(trigger):
+    trigger.configure(investigator_enabled=True)
+    assert trigger(server="db-main")["status"] == "accepted"

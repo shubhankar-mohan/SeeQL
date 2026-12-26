@@ -100,11 +100,17 @@ def _iso() -> str:
 def _trigger_impl(
     alert_type: str, severity: str, server: str | None, summary: str,
 ) -> dict:
+    from config import get_config
     from storage import writer
     # Same limits as an inbound webhook alert (api/webhook_routes.py), checked
     # before anything is stored: the server must be one SeeQL monitors, and
     # it must have a free investigation slot. mcp.allowed_servers (checked by
     # wrap_tool) only narrows which servers a client may name.
+    if not (get_config().get("investigator") or {}).get("enabled", True):
+        raise ToolRejected(
+            "the investigator is disabled (investigator.enabled: false); "
+            "no investigation was started."
+        )
     named = server or _default_server()
     sid = _monitored_server(named)
     if sid is None:

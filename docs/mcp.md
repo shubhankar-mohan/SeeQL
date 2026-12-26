@@ -225,7 +225,8 @@ mcp_safety`) so the LLM naturally backs off.
 alert: `server` must be an active, configured server (or a Cloud SQL
 server's `project:instance` id; omitted means the primary), and the call is
 refused while that server has `investigator.max_concurrent_per_server` open
-investigations. A refused trigger stores nothing.
+investigations or while `investigator.enabled` is false. A refused trigger
+stores nothing.
 
 ## Resources
 
