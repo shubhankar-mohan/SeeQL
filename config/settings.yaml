@@ -17,6 +17,12 @@ production_db:
   database: "your_database"         # Default schema for EXPLAIN queries
   pool_size: 5                      # 5 connections: collectors + agent live tools need headroom
   connect_timeout: 10
+  # Limits on every SeeQL session (set again on each pool checkout; 0 = off).
+  # Can also be set per server under `servers:`.
+  lock_wait_timeout: 5              # s to wait for a metadata lock (e.g. behind a pending ALTER)
+  max_execution_time_ms: 10000      # SELECT run-time cap; the agent's live tools set their own
+  read_timeout: 30                  # s socket read/write timeouts (mysql-connector 9.x)
+  write_timeout: 30
 
 # --- Monitoring Database (SQLite on local disk) ---
 # SQLite is the right choice here: single agent process, append-heavy writes,

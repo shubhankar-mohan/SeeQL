@@ -25,9 +25,10 @@ from pathlib import Path
 from typing import Generator
 
 import mysql.connector
-from mysql.connector import pooling
+from mysql.connector import errors as mysql_errors, pooling
+from mysql.connector.constants import DEFAULT_CONFIGURATION as _CONNECTOR_OPTIONS
 
-from config import get_mon_db_config
+from config import get_config, get_mon_db_config
 
 logger = logging.getLogger(__name__)
 
@@ -35,12 +36,57 @@ logger = logging.getLogger(__name__)
 # Production MySQL — Multi-Server Connection Pools
 # ---------------------------------------------------------------------------
 
+# Limits for every monitoring session; override per server or under
+# `production_db:`. 0 turns a limit off. The server's own default
+# lock_wait_timeout is a year, so without this one EXPLAIN queued behind a
+# pending ALTER held its pool slot, and stalled the medium loop, for as long
+# as the ALTER waited.
+_SESSION_LIMIT_DEFAULTS = {
+    "lock_wait_timeout": 5,         # s, metadata-lock wait
+    "max_execution_time_ms": 10000,  # ms, SELECT run time
+    "read_timeout": 30,             # s, socket read (connector option)
+    "write_timeout": 30,            # s, socket write (connector option)
+}
+
+
+def _limit(db_config: dict, key: str) -> int:
+    """A session limit from the server's config, then `production_db:`,
+    then the built-in default. An invalid value falls back to the default."""
+    if key in db_config:
+        value = db_config[key]
+    else:
+        value = (get_config().get("production_db") or {}).get(
+            key, _SESSION_LIMIT_DEFAULTS[key]
+        )
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        logger.warning(
+            f"Invalid MySQL session limit {key}={value!r}; "
+            f"using {_SESSION_LIMIT_DEFAULTS[key]}"
+        )
+        return _SESSION_LIMIT_DEFAULTS[key]
+
+
+def _session_limits_sql(db_config: dict) -> str | None:
+    """The SET statement run on every checkout, or None if both are off."""
+    parts = []
+    lock_wait = _limit(db_config, "lock_wait_timeout")
+    if lock_wait:
+        parts.append(f"lock_wait_timeout = {lock_wait}")
+    max_exec = _limit(db_config, "max_execution_time_ms")
+    if max_exec:
+        parts.append(f"max_execution_time = {max_exec}")
+    return "SET SESSION " + ", ".join(parts) if parts else None
+
 
 class ConnectionManager:
     """Manages MySQL connection pools for multiple monitored servers."""
 
     def __init__(self):
         self._pools: dict[str, pooling.MySQLConnectionPool] = {}
+        self._session_sql: dict[str, str | None] = {}
+        self._limits_warned: set[str] = set()
         self._lock = threading.Lock()
 
     def _create_pool(self, server_id: str, db_config: dict) -> pooling.MySQLConnectionPool:
@@ -56,6 +102,11 @@ class ConnectionManager:
             "database": db_config.get("database"),
             "connect_timeout": connect_timeout,
         }
+        # Socket timeouts so a hung server cannot block a collector thread
+        # forever (connector 9.x; older versions don't know the options).
+        for option in ("read_timeout", "write_timeout"):
+            if option in _CONNECTOR_OPTIONS:
+                mysql_params[option] = _limit(db_config, option) or None
 
         pool = pooling.MySQLConnectionPool(
             pool_name=f"seeql_{server_id}",
@@ -79,14 +130,51 @@ class ConnectionManager:
                     server = get_server_registry().get_server(server_id)
                     if not server:
                         raise ValueError(f"Unknown server_id: {server_id}")
+                    self._session_sql[server_id] = _session_limits_sql(server.db_config)
                     self._pools[server_id] = self._create_pool(server_id, server.db_config)
         return self._pools[server_id]
+
+    def session_sql(self, server_id: str) -> str | None:
+        """SET statement for the server's session limits (defaults if the
+        server's pool was not created through get_pool())."""
+        if server_id not in self._session_sql:
+            self._session_sql[server_id] = _session_limits_sql({})
+        return self._session_sql[server_id]
+
+    def checkout(self, server_id: str):
+        """Take a connection from the server's pool with session limits set.
+
+        The pool resets the session when a connection is returned, which
+        wipes session variables, so the limits are set on every checkout.
+        A connection error while setting them is raised (after the slot is
+        returned); a server that rejects the SET is logged and used as is.
+        """
+        conn = self.get_pool(server_id).get_connection()
+        sql = self.session_sql(server_id)
+        if not sql:
+            return conn
+        try:
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql)
+            finally:
+                cursor.close()
+        except mysql.connector.Error as e:
+            if isinstance(e, (mysql_errors.OperationalError, mysql_errors.InterfaceError)):
+                _return_to_pool(conn, server_id)
+                raise
+            if server_id not in self._limits_warned:
+                self._limits_warned.add(server_id)
+                logger.warning(f"Could not set session limits on '{server_id}' ({sql}): {e}")
+        except BaseException:
+            _return_to_pool(conn, server_id)
+            raise
+        return conn
 
     def health_check(self, server_id: str) -> bool:
         """Check if a specific server is reachable."""
         try:
-            pool = self.get_pool(server_id)
-            conn = pool.get_connection()
+            conn = self.checkout(server_id)
             try:
                 cursor = conn.cursor()
                 cursor.execute("SELECT 1")
@@ -101,6 +189,8 @@ class ConnectionManager:
     def close_all(self) -> None:
         """Close all connection pools."""
         self._pools.clear()
+        self._session_sql.clear()
+        self._limits_warned.clear()
 
 
 def _return_to_pool(conn, server_id: str) -> None:
@@ -148,7 +238,7 @@ def get_prod_connection(server_id: str | None = None) -> Generator:
 
     conn = None
     try:
-        conn = _connection_manager.get_pool(server_id).get_connection()
+        conn = _connection_manager.checkout(server_id)
         yield conn
     except mysql.connector.Error as e:
         logger.error(f"Production DB connection error ({server_id}): {e}")

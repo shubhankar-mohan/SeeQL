@@ -11,6 +11,7 @@ queries by total time. This gives the LLM agent the ability to:
 Safety:
     - Uses EXPLAIN only (read-only, never executes the query)
     - Skips DDL, DML, and non-SELECT statements
+    - Stops for the cycle after one EXPLAIN times out on a metadata lock
     - Truncates large plans to 64KB
     - Has its own error handling per query
 """
@@ -37,6 +38,14 @@ _EXPLAINABLE_PREFIXES = ("SELECT", "WITH")
 
 # Max EXPLAIN JSON size to store
 _MAX_EXPLAIN_SIZE = 65536
+
+# ER_LOCK_WAIT_TIMEOUT: the session's lock_wait_timeout ran out, e.g. queued
+# behind a pending ALTER on the table.
+_LOCK_WAIT_TIMEOUT_ERRNO = 1205
+
+
+class _LockWaitTimeout(Exception):
+    """An EXPLAIN gave up waiting for a metadata lock."""
 
 
 class ExplainCaptureCollector(BaseCollector):
@@ -88,7 +97,17 @@ class ExplainCaptureCollector(BaseCollector):
                     logger.debug("skipping EXPLAIN for %s — no schema recorded", digest[:16])
                     continue
 
-                explain_json = self._run_explain(conn, q, sql_text)
+                try:
+                    explain_json = self._run_explain(conn, q, sql_text)
+                except _LockWaitTimeout as e:
+                    # Every other EXPLAIN on that table would wait just as
+                    # long; one wait per cycle keeps the medium loop moving.
+                    logger.warning(
+                        f"explain_capture: EXPLAIN on `{schema_name}` timed out waiting "
+                        f"for a metadata lock (pending DDL?); skipping the remaining "
+                        f"EXPLAINs this cycle: {e}"
+                    )
+                    break
                 if explain_json:
                     rows.append({
                         "captured_at": now,
@@ -140,6 +159,8 @@ class ExplainCaptureCollector(BaseCollector):
             return explain_output
 
         except Exception as e:
+            if getattr(e, "errno", None) == _LOCK_WAIT_TIMEOUT_ERRNO:
+                raise _LockWaitTimeout(str(e)) from e
             logger.debug(
                 f"EXPLAIN failed for digest {(query_info.get('digest') or '?')[:16]}: {e}"
             )

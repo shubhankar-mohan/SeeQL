@@ -33,7 +33,14 @@ production_db:
   database: "your_database"           # Default schema for EXPLAIN
   pool_size: 5                        # Collectors + agent live-tools need headroom
   connect_timeout: 10
+  lock_wait_timeout: 5                # s; metadata-lock wait per SeeQL session (0 = off)
+  max_execution_time_ms: 10000        # SELECT run-time cap per SeeQL session (0 = off)
+  read_timeout: 30                    # s; socket read/write timeouts
+  write_timeout: 30
 ```
+
+The session limits are set again on every pool checkout, because the pool's
+session reset clears them.
 
 This `production_db:` block configures a single host inside your config file.
 Secrets come from the environment via `${VAR}` — there are no `PROD_DB_*`
@@ -72,7 +79,8 @@ servers:
 
 Per-server fields: `display_name, environment, role, cluster_id,
 primary_server_id, host, port, user, password, database, pool_size,
-connect_timeout, gcp`. The scheduler runs every active server and the dashboard
+connect_timeout, lock_wait_timeout, max_execution_time_ms, read_timeout,
+write_timeout, gcp`. The scheduler runs every active server and the dashboard
 gets a per-server dropdown. (A single host may use a top-level `production_db:`
 block instead of `servers:`.)
 
