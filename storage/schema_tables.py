@@ -82,11 +82,20 @@ def current_tables_sql(*, server_scoped: bool = True, sid: str = "?") -> str:
     """
 
 
+# The collector stores a table's CREATE TABLE when it changes and at least
+# every 7 days (collectors.slow_loop._DDL_REFRESH); a day more covers a
+# capture that waits a few cycles behind the per-cycle cap.
+DDL_LOOKBACK_DAYS = 8
+
 # The newest stored CREATE TABLE of a current-table row aliased `c` (most rows
-# carry none: it is stored on change and about once a week).
-LAST_CREATE_STMT_SQL = """(
+# carry none). It looks back DDL_LOOKBACK_DAYS from the table's newest row,
+# not further: history written by an older build, which seldom stored one,
+# would otherwise be walked row by row for every table without a recent copy.
+LAST_CREATE_STMT_SQL = f"""(
     SELECT s.create_stmt FROM schema_snapshots s
     WHERE s.table_schema = c.table_schema AND s.table_name = c.table_name
       AND s.server_id = c.server_id AND s.create_stmt IS NOT NULL
+      AND s.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', c.snapshot_time,
+                                      '-{DDL_LOOKBACK_DAYS} days')
     ORDER BY s.snapshot_time DESC LIMIT 1
 )"""

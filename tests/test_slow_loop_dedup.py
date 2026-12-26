@@ -470,3 +470,54 @@ def test_redundant_list_reader_sees_the_full_list_after_quiet_cycles(mon):
     _quiet_day(RedundantIndexCollector(), mysql, cycles=3)
     listed = _list_redundant_indexes_impl(SID, 50)
     assert _table_names(listed) == {r["table_name"] for r in mysql.redundant}
+
+
+def _pad_without_ddl(db_path, start, days):
+    """Rows every 30 minutes for `days` days from `start`, without a CREATE
+    TABLE, like the history an older build wrote for every table."""
+    con = sqlite3.connect(str(db_path))
+    con.execute("""
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+        INSERT INTO schema_snapshots (snapshot_time, server_id, table_schema, table_name,
+                                      schema_hash, index_hash, create_stmt,
+                                      table_rows, data_mb, index_mb)
+        SELECT strftime('%Y-%m-%dT%H:%M:%f', ?, '+' || (i * 30) || ' minutes'),
+               s.server_id, s.table_schema, s.table_name, s.schema_hash, s.index_hash, NULL,
+               s.table_rows, s.data_mb, s.index_mb
+        FROM n, (SELECT * FROM schema_snapshots WHERE create_stmt IS NOT NULL
+                 GROUP BY table_schema, table_name) s
+    """, (days * 48, start.isoformat()))
+    con.commit()
+    con.close()
+
+
+def _no_pk_steps(db_path):
+    from storage.schema_tables import LAST_CREATE_STMT_SQL, current_tables_sql
+    steps = [0]
+    con = sqlite3.connect(str(db_path))
+
+    def tick():
+        steps[0] += 1
+        return 0
+    con.set_progress_handler(tick, 100)
+    con.execute(f"""
+        SELECT DISTINCT table_schema, table_name FROM ({current_tables_sql()}) c
+        WHERE {LAST_CREATE_STMT_SQL} NOT LIKE '%PRIMARY KEY%' LIMIT 10
+    """, (SID, SID)).fetchall()
+    con.close()
+    return steps[0]
+
+
+def test_no_pk_list_does_not_walk_old_history_for_a_missing_copy(mon):
+    """A table whose last stored CREATE TABLE is older than the refresh
+    period used to make the no-PK list walk every row of its history (an
+    install upgraded from a build that seldom stored one walked 90 days of
+    rows per table). The collector refreshes the copy weekly, so the lookup
+    reads at most a little more than that."""
+    mysql = FakeMySQL(n_tables=20)
+    _quiet_day(SchemaSnapshotCollector(), mysql, cycles=1)   # copies stored at T0
+    _pad_without_ddl(mon, T0 + timedelta(hours=1), days=10)
+    short = _no_pk_steps(mon)
+    _pad_without_ddl(mon, T0 + timedelta(days=10, hours=1), days=50)
+    long = _no_pk_steps(mon)
+    assert long < short * 1.5, (short, long)
