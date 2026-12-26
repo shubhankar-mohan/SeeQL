@@ -25,7 +25,7 @@
                 <div class="font-bold text-marker">Lock wait {{ lock.wait_seconds }}s</div>
                 <div class="text-sm">PID {{ lock.waiting_pid }} blocked by PID {{ lock.blocking_pid }}</div>
                 {% if lock.waiting_query %}
-                <div class="text-xs text-pencil/60 truncate max-w-[500px]">{{ lock.waiting_query }}</div>
+                <div class="text-xs text-pencil/60 truncate max-w-[500px]">{{ lock.waiting_query|sql }}</div>
                 {% endif %}
             </div>
             <span class="text-pencil/40 text-lg transition-transform duration-100"
@@ -65,7 +65,7 @@
             <span class="text-xl mt-0.5">&#9203;</span>
             <div class="font-body flex-1">
                 <div class="font-bold">Long transaction: {{ txn.age_sec }}s (PID {{ txn.pid }})</div>
-                <div class="text-xs text-pencil/60 truncate max-w-[500px]">{{ txn.trx_query or 'idle — no active query (possible app bug: missing COMMIT)' }}</div>
+                <div class="text-xs text-pencil/60 truncate max-w-[500px]">{{ txn.trx_query|sql or 'idle — no active query (possible app bug: missing COMMIT)' }}</div>
             </div>
             <span class="text-pencil/40 text-lg transition-transform duration-100"
                   :class="open ? 'rotate-90' : ''">&#9654;</span>

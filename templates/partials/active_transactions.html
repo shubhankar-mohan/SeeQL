@@ -34,8 +34,8 @@
                 </td>
                 <td class="px-4 py-2">{{ txn.pid }}</td>
                 <td class="px-4 py-2">
-                    <div class="truncate max-w-[200px] md:max-w-[400px]" title="{{ txn.trx_query }}">
-                        {{ txn.trx_query or '—' }}
+                    <div class="truncate max-w-[200px] md:max-w-[400px]" title="{{ txn.trx_query|sql }}">
+                        {{ txn.trx_query|sql or '—' }}
                     </div>
                 </td>
                 <td class="px-4 py-2 text-right hidden md:table-cell">{{ txn.rows_locked }}</td>

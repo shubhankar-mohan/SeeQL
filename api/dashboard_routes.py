@@ -9,6 +9,7 @@ from api.query_helpers import (
 )
 from api.digest_window import increases, latest_in_window, window_totals
 from api.remediation import get_remediation
+from api.sql_display import display_explain, display_sql
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["dashboard"])
@@ -372,7 +373,7 @@ def dashboard_todo(request: Request, server: str = None):
             "icon": "🚨",
             "title": f"Lock wait {lock['wait_seconds']}s — KILL {lock['blocking_pid']}",
             "detail": f"PID {lock['waiting_pid']} blocked by PID {lock['blocking_pid']}",
-            "query_preview": (lock.get("waiting_query") or "")[:100],
+            "query_preview": (display_sql(lock.get("waiting_query")) or "")[:100],
             "timestamp": lock.get("snapshot_time", ""),
             "diagnosis": lock_rem.get("diagnosis", ""),
             "steps": lock_rem.get("steps", []),
@@ -416,7 +417,7 @@ def dashboard_todo(request: Request, server: str = None):
             "icon": "⏳",
             "title": f"Transaction {txn['age_sec']}s — PID {txn['pid']}",
             "detail": f"Rows locked: {txn.get('rows_locked', 0)}, modified: {txn.get('rows_modified', 0)}",
-            "query_preview": (txn.get("trx_query") or "idle")[:100],
+            "query_preview": (display_sql(txn.get("trx_query")) or "idle")[:100],
             "timestamp": txn.get("snapshot_time", ""),
             "diagnosis": txn_rem.get("diagnosis", ""),
             "steps": txn_rem.get("steps", []),
@@ -575,7 +576,7 @@ def dashboard_todo(request: Request, server: str = None):
             "icon": "⏳",
             "title": f"Long transaction: {txn['age_sec']}s (PID {txn['pid']})",
             "detail": f"Rows locked: {txn.get('rows_locked', 0)}, modified: {txn.get('rows_modified', 0)}",
-            "query_preview": (txn.get("trx_query") or "idle")[:100],
+            "query_preview": (display_sql(txn.get("trx_query")) or "idle")[:100],
             "timestamp": txn.get("snapshot_time", ""),
             "frequency": "",
             "diagnosis": txn_rem.get("diagnosis", ""),
@@ -665,7 +666,8 @@ def dashboard_todo(request: Request, server: str = None):
         ORDER BY COUNT(*) DESC LIMIT 5
     """, p)
     if slow_repeaters:
-        lines = [f"{r['cnt']}x | avg {(r['avg_time'] or 0):.2f}s | max {(r['max_time'] or 0):.2f}s | {r['sql_text'][:80]}"
+        lines = [f"{r['cnt']}x | avg {(r['avg_time'] or 0):.2f}s | max {(r['max_time'] or 0):.2f}s | "
+                 f"{(display_sql(r['sql_text']) or '')[:80]}"
                  for r in slow_repeaters]
         insights.append({
             "icon": "🐢",
@@ -958,6 +960,8 @@ def partial_query_detail(request: Request, digest: str, server: str = None):
     """, (digest, sid))
 
     explain_signals = _analyze_explain(explain)
+    if explain:
+        explain["explain_json"] = display_explain(explain.get("explain_json"))
 
     return request.app.state.templates.TemplateResponse(request, "partials/query_detail.html", {
         "request": request,

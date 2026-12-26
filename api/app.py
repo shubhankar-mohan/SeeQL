@@ -42,6 +42,10 @@ def create_app() -> FastAPI:
     # Jinja2 templates
     templates_dir = BASE_DIR / "templates"
     templates = Jinja2Templates(directory=str(templates_dir))
+    # Statement text is shown with its literals masked (api/sql_display.py).
+    from api.sql_display import display_sql, show_sql_literals
+    templates.env.filters["sql"] = display_sql
+    templates.env.globals["show_sql_literals"] = show_sql_literals
     app.state.templates = templates
 
     # Core routers

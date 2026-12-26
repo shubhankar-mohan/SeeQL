@@ -290,6 +290,13 @@ api:
   auth_token: ${SEEQL_API_TOKEN}    # unset = no auth (private networks only)
   protect_reads: false              # also require the token on /api/v1 GETs
 
+# --- Dashboard ---
+dashboard:
+  # Lock waits, open transactions, slow-log rows, query samples and EXPLAIN
+  # conditions are shown with literal values (strings, numbers, comments,
+  # emails) masked. true shows them as captured.
+  show_sql_literals: false
+
 # --- MCP Server (Model Context Protocol — external Claude clients) ---
 mcp:
   enabled: true

@@ -317,6 +317,15 @@ for direct API consumption.
 Every page and partial takes `?server=<id>` (default: the default server)
 and shows only that server's data.
 
+Statement text the dashboard displays (lock waits, open transactions,
+slow-log repeaters, query samples and the conditions in EXPLAIN plans) has
+its literal values masked: strings, numbers, comments and emails become
+`?`, keywords and identifiers stay. Set `dashboard.show_sql_literals: true`
+to show it as captured. Statements offered for copying (`KILL <pid>`,
+`ALTER TABLE ... ADD INDEX`) are built from ids and identifiers and are
+never masked. The JSON endpoints (`/data/*`, `/api/v1/*`) return stored
+text unchanged; protect them with `api.protect_reads`.
+
 ## Prometheus metrics
 
 `GET /metrics` exposes ~20 gauges + counters. Every `mysql_*` gauge below
