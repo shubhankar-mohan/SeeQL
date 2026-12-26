@@ -16,12 +16,15 @@ working. Three properties matter at that size:
 """
 
 import os
+import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 
 import pytest
 
 import config as config_module
+import storage.connection as connection
 import storage.retention as retention
 from storage.connection import get_mon_connection, reset_connections
 
@@ -138,6 +141,78 @@ class TestSizeGuardUsesLiveData:
 
         assert retention.check_db_size() is True
         assert _count_status_rows() == 5
+
+
+class _HoldRecorder:
+    """Stands in for the writer lock and records how long each hold lasts."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.holds: list[float] = []
+
+    def __enter__(self):
+        self._lock.acquire()
+        self._t0 = time.perf_counter()
+
+    def __exit__(self, *exc):
+        self.holds.append(time.perf_counter() - self._t0)
+        self._lock.release()
+
+
+def _busy_wait_us(us):
+    end = time.perf_counter() + us / 1e6
+    while time.perf_counter() < end:
+        pass
+
+
+class TestBatchesAreTimeBounded:
+    """A 10,000-row batch held the writer lock for up to 5.9 s on a six-month
+    DB (indexes whose keys are spread across the table make each deleted row
+    touch its own page). Collectors waited up to 5.4 s, and other processes,
+    whose busy timeout is 5 s, fail. A slow batch must shrink the next one."""
+
+    def test_slow_batches_shrink_so_each_holds_the_lock_briefly(self, mon_db, monkeypatch):
+        _, db_path = mon_db
+        _configure(db_path, retention={"batch_rows": 4000})
+        monkeypatch.setattr(retention, "_BATCH_TARGET_SEC", 0.1)
+        monkeypatch.setattr(retention, "RETENTION_TABLES",
+                            {"global_status_snapshots": "snapshot_time"})
+        _seed_status_rows(8000, days_ago=200)
+        with get_mon_connection() as conn:
+            # ~0.2 ms per deleted row: a 4000-row batch holds the lock ~0.8 s.
+            conn.create_function("pause_us", 1, _busy_wait_us)
+            conn.execute("CREATE TEMP TRIGGER slow_delete AFTER DELETE ON "
+                         "global_status_snapshots BEGIN SELECT pause_us(200); END")
+        recorder = _HoldRecorder()
+        monkeypatch.setattr(connection, "_mon_lock", recorder)
+
+        results = retention.run_retention_cleanup()
+
+        assert results["global_status_snapshots"] == 8000
+        holds = sorted(recorder.holds, reverse=True)
+        assert holds[0] > 0.5, "the first batch runs at the configured size"
+        assert holds[1] < 0.4, f"later batches still hold the lock {holds[1]:.2f} s"
+
+    def test_batch_size_shrinks_after_a_slow_batch_and_grows_back_slowly(self, monkeypatch):
+        monkeypatch.setattr(retention, "_BATCH_TARGET_SEC", 0.5)
+        sizer = retention._BatchSizer(10_000)
+        assert sizer.rows == 10_000
+
+        sizer.update(5.0)                       # 10x too slow
+        assert sizer.rows == 1_000
+        sizer.update(50.0)                      # never below the floor
+        assert sizer.rows == retention._MIN_BATCH_ROWS
+
+        sizer.update(0.4)                       # near the target: keep
+        assert sizer.rows == retention._MIN_BATCH_ROWS
+        sizer.update(0.01)                      # fast: grow by a quarter
+        assert sizer.rows == retention._MIN_BATCH_ROWS * 5 // 4
+        for _ in range(50):
+            sizer.update(0.01)
+        assert sizer.rows == 10_000             # never above batch_rows
+
+    def test_floor_never_exceeds_a_small_configured_batch(self):
+        assert retention._BatchSizer(100).update(9.0) == 100
 
 
 @pytest.fixture(autouse=True)

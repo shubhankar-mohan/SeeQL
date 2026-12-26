@@ -79,6 +79,13 @@ PER_TABLE_RETENTION_DAYS = {
 # its own DELETE, so collectors keep writing while a large backlog is purged.
 DEFAULT_BATCH_ROWS = 10_000
 
+# A batch should hold the writer lock about this long. Deleting from an index
+# whose keys are spread across the table touches one page per row, so 10,000
+# rows can hold the lock for seconds: collectors wait, and other processes
+# (MCP server, external scripts) give up after their 5 s busy timeout.
+_BATCH_TARGET_SEC = 0.5
+_MIN_BATCH_ROWS = 500
+
 # Pause between batches so threads waiting on the writer lock get it.
 # threading.Lock is not FIFO: without a pause the purge loop re-acquires the
 # lock immediately and collectors still starve.
@@ -190,23 +197,49 @@ def _batch_rows() -> int:
         return DEFAULT_BATCH_ROWS
 
 
-def _delete_table_older_than(table: str, ts_col: str, cutoff: str, batch_rows: int) -> int:
+class _BatchSizer:
+    """Rows per DELETE batch, sized so one batch holds the writer lock for
+    about ``_BATCH_TARGET_SEC``.
+
+    After a slow batch the next one shrinks in proportion at once (not below
+    ``_MIN_BATCH_ROWS``); after a fast one it grows back by a quarter, up to
+    ``retention.batch_rows``. One sizer serves every table of a pass.
+    """
+
+    def __init__(self, max_rows: int):
+        self.max_rows = max_rows
+        self.floor = min(_MIN_BATCH_ROWS, max_rows)
+        self.rows = max_rows
+
+    def update(self, held_sec: float) -> int:
+        if held_sec > _BATCH_TARGET_SEC:
+            self.rows = max(self.floor, int(self.rows * _BATCH_TARGET_SEC / held_sec))
+        elif held_sec < _BATCH_TARGET_SEC / 2:
+            self.rows = min(self.max_rows, self.rows + max(1, self.rows // 4))
+        return self.rows
+
+
+def _delete_table_older_than(table: str, ts_col: str, cutoff: str, sizer: _BatchSizer) -> int:
     """Delete rows with ``ts_col < cutoff`` in batches, committing each one.
 
     Every batch takes and releases the writer lock through its own
     ``get_mon_connection()`` block, so a backlog of millions of rows never
     holds the lock (and every collector) for the whole purge, and a failure
-    part-way through keeps the batches already committed. Raises on failure.
+    part-way through keeps the batches already committed. Each batch's lock
+    hold sizes the next (see ``_BatchSizer``). Raises on failure.
     """
     deleted_total = 0
     while True:
+        batch_rows = sizer.rows
         with get_mon_connection() as conn:
+            held_from = time.monotonic()
             cursor = conn.execute(
                 f"DELETE FROM {table} WHERE rowid IN ("
                 f"SELECT rowid FROM {table} WHERE {ts_col} < ? LIMIT ?)",
                 (cutoff, batch_rows),
             )
             deleted = cursor.rowcount
+        sizer.update(time.monotonic() - held_from)  # includes the commit
         deleted_total += deleted
         if deleted < batch_rows:
             return deleted_total
@@ -221,7 +254,7 @@ def _delete_older_than(retention_days: float, now: datetime | None = None) -> di
     One table failing does not stop the others.
     """
     now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-    batch_rows = _batch_rows()
+    sizer = _BatchSizer(_batch_rows())
     results: dict[str, int] = {}
 
     for table, ts_col in RETENTION_TABLES.items():
@@ -229,7 +262,7 @@ def _delete_older_than(retention_days: float, now: datetime | None = None) -> di
         cutoff = (now - timedelta(days=table_days)).isoformat()
         started = time.monotonic()
         try:
-            deleted = _delete_table_older_than(table, ts_col, cutoff, batch_rows)
+            deleted = _delete_table_older_than(table, ts_col, cutoff, sizer)
         except Exception as e:
             logger.warning(f"  {table}: cleanup failed: {e}")
             results[table] = -1
