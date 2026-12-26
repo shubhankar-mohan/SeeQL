@@ -98,6 +98,13 @@ curl -i -X POST http://127.0.0.1:8765/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
+With `auth: bearer` (the default) the token comes from `SEEQL_MCP_TOKEN`
+(or `mcp.http.auth_token`). If it is unset — including the shipped
+`"${SEEQL_MCP_TOKEN}"` placeholder left unresolved — the server refuses to
+start on a non-loopback bind, and on a loopback bind starts without
+authentication and logs a warning. The placeholder text is never accepted
+as a token.
+
 If you bind to a non-loopback interface with `auth: none`, the server
 logs a loud warning.
 
@@ -123,7 +130,7 @@ mcp:
     bind: "127.0.0.1"
     port: 8765
     auth: "bearer"                    # bearer | none
-    auth_token: "${SEEQL_MCP_TOKEN}"  # env-var-substituted
+    auth_token: "${SEEQL_MCP_TOKEN}"  # env-var-substituted; unset = no token
 ```
 
 ### Response size
