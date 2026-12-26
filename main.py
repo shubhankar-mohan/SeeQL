@@ -600,6 +600,11 @@ def cmd_api(with_scheduler: bool = True):
                 scheduler.shutdown(wait=True)
             except Exception as e:
                 logger.warning(f"Scheduler shutdown error: {e}")
+            # A loop stops waiting for a slow server after 90% of its
+            # interval; that run may still be writing. As `seeql run` does.
+            from scheduler.runner import wait_for_collection
+            if not wait_for_collection(timeout=60):
+                logger.warning("A server's collection was still running at shutdown")
         try:
             from scheduler.runner import _flush_sqlite
             _flush_sqlite()
