@@ -214,15 +214,17 @@ class _BatchSizer:
     """Rows per DELETE batch, sized so one batch holds the writer lock for
     about ``_BATCH_TARGET_SEC``.
 
-    After a slow batch the next one shrinks in proportion at once (not below
-    ``_MIN_BATCH_ROWS``); after a fast one it grows back by a quarter, up to
-    ``retention.batch_rows``. One sizer serves every table of a pass.
+    Starts at a quarter of ``retention.batch_rows``. After a slow batch the
+    next one shrinks in proportion at once (not below ``_MIN_BATCH_ROWS``);
+    after a fast one it grows back by a quarter, up to ``batch_rows``. Each
+    table has its own, kept for the whole run, so a table whose deletes are
+    slow starts each size-guard pass at the size it learned.
     """
 
     def __init__(self, max_rows: int):
         self.max_rows = max_rows
         self.floor = min(_MIN_BATCH_ROWS, max_rows)
-        self.rows = max_rows
+        self.rows = max(self.floor, max_rows // 4)
 
     def update(self, held_sec: float) -> int:
         if held_sec > _BATCH_TARGET_SEC:
@@ -261,15 +263,18 @@ def _delete_table_older_than(table: str, ts_col: str, cutoff: str, sizer: _Batch
         time.sleep(_BATCH_PAUSE_SEC)
 
 
-def _delete_older_than(retention_days: float, now: datetime | None = None) -> dict[str, int]:
+def _delete_older_than(retention_days: float, now: datetime | None = None,
+                       sizers: dict[str, _BatchSizer] | None = None) -> dict[str, int]:
     """Delete rows older than ``retention_days`` from every retention table,
-    respecting per-table overrides.
+    respecting per-table overrides. ``sizers`` (table -> batch sizer) carries
+    batch sizes from one pass of a run to the next.
 
     Returns table -> rows deleted, or -1 for a table whose cleanup failed.
     One table failing does not stop the others.
     """
     now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-    sizer = _BatchSizer(_batch_rows())
+    sizers = {} if sizers is None else sizers
+    max_rows = _batch_rows()
     results: dict[str, int] = {}
 
     # Parents first: a table that keeps rows a parent refers to goes last.
@@ -279,6 +284,7 @@ def _delete_older_than(retention_days: float, now: datetime | None = None) -> di
         cutoff = (now - timedelta(days=table_days)).isoformat()
         started = time.monotonic()
         try:
+            sizer = sizers.setdefault(table, _BatchSizer(max_rows))
             deleted = _delete_table_older_than(table, ts_col, cutoff, sizer)
         except Exception as e:
             logger.warning(f"  {table}: cleanup failed: {e}")
@@ -357,7 +363,8 @@ def _history_days(now: datetime) -> float | None:
     return max(0.0, (now - oldest).total_seconds() / 86400)
 
 
-def _size_guard(now: datetime, results: dict[str, int]) -> tuple[bool, float | None]:
+def _size_guard(now: datetime, results: dict[str, int],
+                sizers: dict[str, _BatchSizer] | None = None) -> tuple[bool, float | None]:
     """Shorten the default retention until live data fits ``max_size_mb``.
 
     Once live data passes ``_SIZE_LOW_WATER`` of the limit, cut history back
@@ -393,7 +400,7 @@ def _size_guard(now: datetime, results: dict[str, int]) -> tuple[bool, float | N
         target = max(_MIN_RETENTION_DAYS, min(float(configured), target))
         if target >= history:
             break  # at the one-day floor: nothing more to cut
-        for table, n in _delete_older_than(target, now).items():
+        for table, n in _delete_older_than(target, now, sizers).items():
             if n < 0:
                 results[table] = -1
             elif results.get(table, 0) >= 0:
@@ -485,9 +492,10 @@ def _run_retention_cleanup(now: datetime | None) -> dict[str, int]:
         f"(per-table overrides: {PER_TABLE_RETENTION_DAYS})"
     )
 
-    results = _delete_older_than(retention_days, now)
+    sizers: dict[str, _BatchSizer] = {}
+    results = _delete_older_than(retention_days, now, sizers)
     within_limit, shortened = (
-        _size_guard(now, results) if _get_db_path().exists() else (True, None))
+        _size_guard(now, results, sizers) if _get_db_path().exists() else (True, None))
     total_deleted = sum(n for n in results.values() if n > 0)
     if total_deleted:
         _truncate_wal()
