@@ -615,8 +615,11 @@ class TestStaleCurrentValueIgnored:
         assert {"threads_running", "buffer_pool_hit_ratio"} <= metrics
 
     def test_freshness_follows_a_slower_medium_loop(self, anomaly_db):
-        from alerting.anomaly import detect_anomalies
+        # A 20-minute-old sample also sits inside the baseline window, so
+        # whether it still scores as an anomaly depends on the hour of day;
+        # what matters here is that it is still read as the current value.
+        from alerting.anomaly import compute_baseline, METRIC_CONFIGS
         config_module._config["intervals"]["medium_loop"] = 900  # 15 min cycles
         self._age_current_rows(anomaly_db, minutes=20)
-        metrics = {a.metric for a in detect_anomalies()}
-        assert "threads_running" in metrics
+        b = compute_baseline("threads_running", METRIC_CONFIGS["threads_running"])
+        assert b is not None and b.current == 50
