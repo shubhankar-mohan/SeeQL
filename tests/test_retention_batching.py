@@ -1,7 +1,7 @@
 """Retention must be safe on a large, long-neglected monitoring DB.
 
-Production had 5.5 months / ~19 GB of history when retention first started
-working. Three properties matter at that size:
+An install can hold months of history (tens of GB) by the time retention
+first runs. Three properties matter at that size:
 
 * Deletes are committed in bounded batches. One giant DELETE holds the
   writer lock (and every collector behind it) for as long as the purge

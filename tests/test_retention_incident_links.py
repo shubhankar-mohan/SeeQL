@@ -127,7 +127,7 @@ class TestKeptIncidentsKeepWhatTheyReferTo:
             assert _ids(conn, "agent_analyses") == {analysis}
 
     def test_external_script_interface_is_unchanged(self):
-        """A production nightly script imports these two names."""
+        """External scripts may import these two names."""
         config_module._config = {"retention": {}}
         assert retention.RETENTION_TABLES["anomaly_events"] == "detected_at"
         assert retention.RETENTION_TABLES["agent_analyses"] == "analyzed_at"

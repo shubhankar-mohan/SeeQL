@@ -3,8 +3,8 @@
 test_history_does_not_slow_pages.py covers the HTTP routes. The same SQLite
 file is also read by the agent (its snapshot tools), the MCP sidecar, the
 alert rules, anomaly detection, incident windows and the missing-index
-correlator. Production keeps tens of millions of rows over 90 days, so a reader that walks
-all of it stalls the agent and the sidecar the way the dashboard stalled.
+correlator. A busy server keeps tens of millions of rows over 90 days, so a
+reader that walks all of it stalls the agent and the sidecar the way the dashboard stalled.
 
 Each reader's work is measured in SQLite VM steps before and after copying
 rows to 60-100 days ago in EVERY table with a time column (rows are made up
@@ -25,7 +25,7 @@ from tests.history_helpers import (
 from tests.test_time_window_index_use import _REAL_CONNECT, demo_db  # noqa: F401 (fixture)
 
 # Readers of a whole table that holds one row per incident or per
-# investigation (3,243 and 1 rows in production after half a year): reading
+# investigation (a few thousand rows after months of history): reading
 # it all is cheap and they need every row. The sweep runs once, at startup.
 WHOLE_SMALL_TABLE = {"mcp list_incidents", "mcp list_investigations",
                      "sweep_stale_investigations"}

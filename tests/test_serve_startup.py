@@ -1,8 +1,8 @@
 """`seeql serve` (main.cmd_api) must run the same startup tasks as `seeql run`.
 
 cmd_api used to copy run_scheduler()'s startup sequence but leave out
-sweep_stale_investigations(). Production runs `seeql serve`, so an
-investigation orphaned by a restart stayed in phase3 for months.
+sweep_stale_investigations(), so on an install that runs `seeql serve` an
+investigation orphaned by a restart stayed in phase3 for good.
 """
 
 from unittest.mock import MagicMock

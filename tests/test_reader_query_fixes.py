@@ -193,7 +193,7 @@ def test_incident_max_duration_is_capped_at_a_day(monkeypatch):
 
 def test_resolving_stale_incidents_does_not_read_every_event(demo_db, monkeypatch):  # noqa: F811
     """After the upgrade every window the old build opened is still 'detected'
-    (3,243 in production), and each later event belongs to a later window.
+    (thousands on a long-running install), and each later event belongs to a later window.
     Resolving them must not read every event once per window."""
     from alerting.incidents import resolve_returned_to_baseline
     conn = _REAL_CONNECT(demo_db)

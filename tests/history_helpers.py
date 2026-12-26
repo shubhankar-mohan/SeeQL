@@ -19,7 +19,7 @@ SERVER = "grandline-prod"
 _TIME_COLS = ("snapshot_time", "captured_at", "detected_at", "analyzed_at", "fired_at",
               "received_at", "started_at", "start_time", "sampled_at", "created_at")
 _NOT_HISTORY = {"servers"}
-# Old rows look like production's: anomaly events already grouped into an
+# Old rows look like a long-running install's: anomaly events already grouped into an
 # incident, incidents resolved, investigations finished.
 _OLD_ROW_VALUES = {
     "anomaly_events": {"incident_id": 1},

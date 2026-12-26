@@ -1,8 +1,7 @@
 """Old history must not make a dashboard page or API endpoint do more work.
 
-On a 5.5-month production DB `/dashboard/todo` took 125 s and
-`/api/v1/state-report` 103 s, because some queries read every row ever
-collected: a COUNT(*) used as a "has any data" check, a LIKE over every
+With months of history `/dashboard/todo` and `/api/v1/state-report` took
+minutes, because some queries read every row ever collected: a COUNT(*) used as a "has any data" check, a LIKE over every
 saved EXPLAIN plan, a "last 7 days" sum with no time bound.
 
 Work is measured in SQLite VM steps, not seconds, so this is deterministic.
@@ -107,7 +106,7 @@ def test_unknown_table_schema_lookup_does_not_read_history(counted_app):
 
 
 def test_has_data_checks_do_not_count_every_row():
-    """COUNT(*) reads the whole index (9 s on prod) but takes few VM steps, so
+    """COUNT(*) reads the whole index (seconds on a large DB) but takes few VM steps, so
     the work test above cannot see it. Use SELECT EXISTS(SELECT 1 FROM t)."""
     import pathlib
     import re
