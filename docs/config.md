@@ -180,6 +180,11 @@ retention:
 
 Env: `SEEQL_RETENTION_DAYS`.
 
+Rows a kept incident window still refers to stay with it: its
+`anomaly_events` and its linked `agent_analyses` row (also an analysis an
+investigation links to) are kept as long as the window, so a year of
+incidents keeps its events and root-cause analysis.
+
 **Size guard.** `monitoring_db.max_size_mb` caps *live* data: the file size
 minus free pages. Once live data passes 90% of it, the run shortens the
 default retention just enough to bring it back to about 90%. It measures live

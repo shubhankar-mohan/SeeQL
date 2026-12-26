@@ -64,9 +64,9 @@ RETENTION_TABLES = {
 # raw metrics.
 PER_TABLE_RETENTION_DAYS = {
     "incident_windows": 365,    # 1 year — incidents are high-value history
-    "anomaly_events": 90,       # 3 months — raw anomaly events
+    "anomaly_events": 90,       # 3 months — raw anomaly events (longer while their window is kept)
     "ddl_changes": 365,         # 1 year — schema history
-    "agent_analyses": 180,      # 6 months — LLM reasoning log
+    "agent_analyses": 180,      # 6 months — LLM reasoning log (longer while a kept window links it)
     "alert_history": 180,       # 6 months
     "inbound_alerts": 180,      # 6 months — raw webhook payloads (debug)
     "investigations": 180,      # 6 months — investigation records
@@ -74,6 +74,19 @@ PER_TABLE_RETENTION_DAYS = {
     "investigation_findings": 180,  # 6 months — per-phase findings
 }
 
+# Rows past their own cutoff that a kept parent still refers to stay with it.
+# incident_windows (365 d) outlive their anomaly_events (90 d) and the
+# agent_analyses they link to (180 d); without this a year of incidents
+# showed event counts with no events and linked to deleted analyses. These
+# tables are purged after the others, so a parent and the rows it refers to
+# go in the same run.
+_KEEP_WHILE_REFERENCED = {
+    "anomaly_events": (
+        "incident_id IS NOT NULL AND incident_id IN (SELECT id FROM incident_windows)"),
+    "agent_analyses": (
+        "id IN (SELECT analysis_id FROM incident_windows WHERE analysis_id IS NOT NULL) "
+        "OR id IN (SELECT analysis_id FROM investigations WHERE analysis_id IS NOT NULL)"),
+}
 
 # Rows deleted per committed batch. Each batch holds the writer lock only for
 # its own DELETE, so collectors keep writing while a large backlog is purged.
@@ -228,6 +241,8 @@ def _delete_table_older_than(table: str, ts_col: str, cutoff: str, sizer: _Batch
     part-way through keeps the batches already committed. Each batch's lock
     hold sizes the next (see ``_BatchSizer``). Raises on failure.
     """
+    keep = _KEEP_WHILE_REFERENCED.get(table)
+    where = f"{ts_col} < ?" + (f" AND NOT ({keep})" if keep else "")
     deleted_total = 0
     while True:
         batch_rows = sizer.rows
@@ -235,7 +250,7 @@ def _delete_table_older_than(table: str, ts_col: str, cutoff: str, sizer: _Batch
             held_from = time.monotonic()
             cursor = conn.execute(
                 f"DELETE FROM {table} WHERE rowid IN ("
-                f"SELECT rowid FROM {table} WHERE {ts_col} < ? LIMIT ?)",
+                f"SELECT rowid FROM {table} WHERE {where} LIMIT ?)",
                 (cutoff, batch_rows),
             )
             deleted = cursor.rowcount
@@ -257,7 +272,9 @@ def _delete_older_than(retention_days: float, now: datetime | None = None) -> di
     sizer = _BatchSizer(_batch_rows())
     results: dict[str, int] = {}
 
-    for table, ts_col in RETENTION_TABLES.items():
+    # Parents first: a table that keeps rows a parent refers to goes last.
+    for table, ts_col in sorted(RETENTION_TABLES.items(),
+                                key=lambda item: item[0] in _KEEP_WHILE_REFERENCED):
         table_days = _retention_for(table, retention_days)
         cutoff = (now - timedelta(days=table_days)).isoformat()
         started = time.monotonic()

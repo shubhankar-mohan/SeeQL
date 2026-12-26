@@ -65,6 +65,9 @@ their own built-in period instead:
 | `investigation_samples` | 30 d |
 | everything else | `retention.days` (90 d) |
 
+Anomaly events and analyses that a kept incident window links to are kept
+as long as the window.
+
 Any table can get its own period under `retention.overrides` (for
 example `processlist_snapshots: 7`); an override wins over both.
 
