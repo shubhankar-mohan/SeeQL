@@ -96,11 +96,33 @@ def maybe_redact(sql: str | None) -> str | None:
 # the LLM or an MCP client put back exactly the literals redact_sql masks.
 
 # mysql.connector's "1064 (42000): " prefix: kept, it says what went wrong.
-_ERRNO_PREFIX = re.compile(r"^\s*\d{3,5}\s*(?:\([0-9A-Z]{5}\))?\s*:\s*")
+_ERRNO_PREFIX = re.compile(r"^\s*(\d{3,5})\s*(?:\([0-9A-Z]{5}\))?\s*:\s*")
 # An apostrophe inside an English contraction in MySQL's own message text
 # ("doesn't", "Can't"): not a quote.
 _CONTRACTION = re.compile(r"(?<=[A-Za-z])'(?=(?:t|s|re|ve|ll|d|m)\b)")
 _APOSTROPHE = "’"
+
+# Errors whose quoted parts MySQL fills with names (database, table, column,
+# key), never values: unknown database, ambiguous column, unknown column, no
+# such table, no such key. The name is what the model needs to fix its
+# statement, and names are not masked anywhere else. The text is kept only
+# when every quoted part looks like a name.
+_NAME_ERRNOS = frozenset({1049, 1052, 1054, 1146, 1176})
+_NAME = re.compile(r"(?=.*[A-Za-z_$])[\w$]+(?:\.[\w$]+)*")
+# Where 1054 found the column.
+_CLAUSES = frozenset({
+    "field list", "where clause", "on clause", "order clause", "group statement",
+    "having clause", "from clause", "IN on",
+})
+_QUOTED = re.compile(r"'([^']*)'")
+
+
+def _names_only(body: str) -> bool:
+    plain = _CONTRACTION.sub(_APOSTROPHE, body)
+    parts = _QUOTED.findall(plain)
+    if not parts or "'" in _QUOTED.sub("", plain):
+        return False
+    return all(part in _CLAUSES or _NAME.fullmatch(part) for part in parts)
 
 
 def redact_error(text: str | None) -> str | None:
@@ -109,13 +131,17 @@ def redact_error(text: str | None) -> str | None:
     Quoting in MySQL error text is not balanced (the `near '...'` excerpt
     is printed with its own quotes unescaped), so quote pairs can't be
     trusted: everything from the first single quote to the last one becomes
-    '?' (to the end when there is only one). The rest goes through
+    '?' (to the end when there is only one). Errors that quote only names
+    (unknown column, no such table, ...) are returned as they are. The rest
+    goes through
     redact_sql (double-quoted strings, numbers, emails, comments); the
     errno/SQLSTATE prefix and the message wording are kept."""
     if not text:
         return text
     m = _ERRNO_PREFIX.match(text)
     prefix, body = (text[:m.end()], text[m.end():]) if m else ("", text)
+    if m and int(m.group(1)) in _NAME_ERRNOS and _names_only(body):
+        return text
     if _APOSTROPHE not in body:
         body = _CONTRACTION.sub(_APOSTROPHE, body)
         restore = True

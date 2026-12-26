@@ -135,7 +135,8 @@ agent:
   # On by default: string/number/hex literals are masked with `?` before
   # that text reaches the model, while structure (keywords, identifiers)
   # stays intact. MySQL error text returned by the tools (and to MCP
-  # clients) is masked the same way, quoted parts included. See the README
+  # clients) is masked the same way, quoted parts included, except names in
+  # errors that quote only names (unknown column, no such table). See the README
   # FAQ ("Is my data ever sent to the LLM?").
   redact_sql_literals: true
   # search_slow_log returns REAL SQL plus the user/host that ran it (not

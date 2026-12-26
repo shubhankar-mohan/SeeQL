@@ -60,8 +60,32 @@ class TestRedactError:
         assert out.startswith("1062 (23000): Duplicate entry '?'")
 
     def test_contraction_kept_readable(self):
-        out = redact_error("1146 (42S02): Table 'shop.orders' doesn't exist")
-        assert out == "1146 (42S02): Table '?' doesn't exist"
+        out = redact_error(f"1062 (23000): Duplicate entry '{EMAIL}' doesn't fit")
+        assert out == "1062 (23000): Duplicate entry '?' doesn't fit"
+
+    # Errors whose quoted parts are always names, not values: the model needs
+    # the name to correct its statement, and names are never masked elsewhere.
+    @pytest.mark.parametrize("text", [
+        "1146 (42S02): Table 'shop.orders' doesn't exist",
+        "1054 (42S22): Unknown column 'creatd_at' in 'where clause'",
+        "1054 (42S22): Unknown column 'o.total' in 'field list'",
+        "1049 (42000): Unknown database 'analytics'",
+        "1176 (42000): Key 'idx_status' doesn't exist in table 'orders'",
+        "1052 (23000): Column 'id' in field list is ambiguous",
+    ])
+    def test_identifier_errors_keep_the_names(self, text):
+        assert redact_error(text) == text
+
+    @pytest.mark.parametrize("text", [
+        f"1054 (42S22): Unknown column '{EMAIL}' in 'where clause'",
+        f"1054 (42S22): Unknown column '{SECRET} x' in 'field list'",
+        "1054 (42S22): Unknown column '4111111111111111' in 'where clause'",
+        f"1146 (42S02): Table 'a' doesn't exist near '{SECRET}'",
+        f"1142 (42000): SELECT command denied to user 'app'@'{EMAIL}' for table 'orders'",
+    ])
+    def test_identifier_errors_with_values_still_masked(self, text):
+        out = redact_error(text)
+        assert EMAIL not in out and SECRET not in out and "4111111111111111" not in out
 
     def test_unterminated_quote_masked_to_end(self):
         out = redact_error(f"near 'x = '{EMAIL}")
