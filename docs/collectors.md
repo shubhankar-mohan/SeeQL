@@ -63,13 +63,14 @@ their own built-in period instead:
 | `agent_analyses`, `alert_history`, `inbound_alerts`, `investigations`, `investigation_findings` | 180 d |
 | `anomaly_events` | 90 d |
 | `investigation_samples` | 30 d |
+| everything else | `retention.days` (90 d) |
 
 Any table can get its own period under `retention.overrides` (for
 example `processlist_snapshots: 7`); an override wins over both.
 
-Auto-shrink: when live data exceeds `monitoring_db.max_size_mb`
-(default 5 GB), the run halves `retention.days` and deletes again, round
-by round down to 1 day, until the data fits. Tables with a built-in or
+Auto-shrink: when live data passes 90% of `monitoring_db.max_size_mb`
+(default 5 GB), the tables on `retention.days` are shortened just enough
+to fit; see [config.md](config.md#retention). Tables with a built-in or
 overridden period keep it.
 
 ## Permissions

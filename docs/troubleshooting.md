@@ -169,17 +169,14 @@ them. The file stops growing rather than getting smaller.
 
 **Auto-shrink:** `monitoring_db.max_size_mb` (default 5000) caps the
 *live* data, meaning the file size minus freelist pages. When live data
-exceeds it, the retention job halves the retention period until it fits,
-so set it above what `retention.days` of history needs on your server.
+passes 90% of it, the retention job shortens retention just enough to get
+back to about 90% and logs the effective retention, so set it above what
+`retention.days` of history needs on your server.
 
-**Getting disk space back:** stop SeeQL, make sure there is free space at
-least the size of the DB, then run:
-
-```sql
-sqlite3 data/mysql_monitor.db
-PRAGMA temp_store = FILE;
-VACUUM;
-```
+**Getting disk space back:** in a maintenance window, stop SeeQL and
+`VACUUM INTO` a compacted copy, then swap it in; see
+[config.md → Retention](config.md#retention). It needs free disk about the
+size of the live data and leaves the original untouched until the swap.
 
 ## Still stuck?
 

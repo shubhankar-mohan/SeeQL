@@ -93,7 +93,7 @@ monitoring_db:
   path: "data/mysql_monitor.db"
   wal_mode: true
   busy_timeout_ms: 5000
-  max_size_mb: 5000                    # 5 GB — see retention auto-shrink below
+  max_size_mb: 5000                    # 5 GB of live data — see the retention size guard below
 ```
 
 Env: `SEEQL_DB_MAX_SIZE_MB`.
@@ -160,8 +160,7 @@ completely unaffected — same queries as always.
 
 ## Retention
 
-Global default + per-table overrides. The `max_size_mb` auto-shrink
-temporarily shortens retention if the DB exceeds the configured size.
+Global default + per-table overrides.
 
 The job runs `start_delay_seconds` (default 300) after the process starts,
 then every `intervals.retention_loop`, so a restart does not postpone it by
@@ -180,6 +179,29 @@ retention:
 ```
 
 Env: `SEEQL_RETENTION_DAYS`.
+
+**Size guard.** `monitoring_db.max_size_mb` caps *live* data: the file size
+minus free pages. Once live data passes 90% of it, the run shortens the
+default retention just enough to bring it back to about 90%. It measures live
+bytes per day of history and cuts that many days, so after the first cut each
+run removes about one day and the history kept holds steady. It never keeps
+less than 1 day or more than `days`, and does not shorten tables with their own
+retention (`overrides`, or built-in ones such as `incident_windows`). Each run
+logs the result, e.g. `Retention: effective retention 24.6d (configured 90d,
+shortened to fit max_size_mb)`. For the full `days` of history, set
+`max_size_mb` above what that much history needs.
+
+**The file does not shrink.** Retention never runs `VACUUM`: on a multi-GB
+file it needs as much free disk again and locks out every writer for minutes.
+Deleted rows' pages are reused by new rows, so the file stops growing but
+keeps its size. To give the space back, in a maintenance window stop SeeQL
+and write a compacted copy (needs free disk about the size of the live data):
+
+```sh
+sqlite3 data/mysql_monitor.db "VACUUM INTO 'data/mysql_monitor.compact.db'"
+mkdir -p data/old && mv data/mysql_monitor.db* data/old/   # the DB and its -wal/-shm
+mv data/mysql_monitor.compact.db data/mysql_monitor.db
+```
 
 ## Schemas to ignore
 

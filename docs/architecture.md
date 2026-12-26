@@ -58,7 +58,10 @@ doesn't bite. Benefits:
 - Zero network latency (same VM as the agent)
 - No connection pool, no credentials, no monthly cost
 - WAL mode gives concurrent reads while writing
-- ~1 GB/month at default collection rates; 3–4 GB at 90-day retention
+- ~1 GB/month at default collection rates on a modest schema, more with
+  thousands of tables; `monitoring_db.max_size_mb` caps live data by
+  shortening retention, and the file never shrinks on its own (see
+  [config.md](config.md#retention))
 - The LLM agent runs on the same host and reads the same file
 
 Scale-out path: migrate to ClickHouse or BigQuery when one VM can't

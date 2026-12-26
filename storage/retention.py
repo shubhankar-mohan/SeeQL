@@ -12,6 +12,7 @@ freed pages go to SQLite's freelist and are reused by new inserts, so the
 file stops growing without being rewritten. See run_retention_cleanup().
 """
 
+import math
 import os
 import threading
 import time
@@ -20,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from config import get_config
-from storage.connection import get_mon_connection
+from storage.connection import get_mon_connection, get_mon_reader
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,36 @@ DEFAULT_START_DELAY_SEC = 300
 # deleting alongside the first.
 _run_lock = threading.Lock()
 
+DEFAULT_MAX_SIZE_MB = 5000
+# The size guard brings live data back to this fraction of max_size_mb, so a
+# day's growth still fits under the limit before the next run.
+_SIZE_LOW_WATER = 0.9
+_MIN_RETENTION_DAYS = 1.0
+# Each guard pass re-estimates from the new size and cuts at least 10% more
+# history, so a few are enough; the bound keeps one run from looping on a DB
+# whose size sits mostly in tables with their own retention.
+_MAX_GUARD_PASSES = 10
+
+# Outcome of the last run in this process; see retention_status().
+_status: dict = {}
+
+
+def _override_days(table: str) -> int | None:
+    """A table's own retention in days, or None if it follows the default."""
+    cfg_overrides = get_config().get("retention", {}).get("overrides", {}) or {}
+    if table in cfg_overrides:
+        try:
+            return int(cfg_overrides[table])
+        except (TypeError, ValueError):
+            # A malformed override (e.g. a YAML typo like `alert_history: ninety`)
+            # must not abort the whole retention run — fall back to the default.
+            logger.warning(
+                "Invalid retention override for %r (%r); using the default",
+                table, cfg_overrides[table],
+            )
+            return None
+    return PER_TABLE_RETENTION_DAYS.get(table)
+
 
 def _retention_for(table: str, default_days: int) -> int:
     """Resolve retention for a table, applying per-table overrides first.
@@ -103,21 +134,8 @@ def _retention_for(table: str, default_days: int) -> int:
           overrides:
             incident_windows: 180
     """
-    cfg_overrides = get_config().get("retention", {}).get("overrides", {}) or {}
-    if table in cfg_overrides:
-        try:
-            return int(cfg_overrides[table])
-        except (TypeError, ValueError):
-            # A malformed override (e.g. a YAML typo like `alert_history: ninety`)
-            # must not abort the whole retention run — fall back to the default.
-            logger.warning(
-                "Invalid retention override for %r (%r); using default %d days",
-                table, cfg_overrides[table], default_days,
-            )
-            return default_days
-    if table in PER_TABLE_RETENTION_DAYS:
-        return PER_TABLE_RETENTION_DAYS[table]
-    return default_days
+    days = _override_days(table)
+    return default_days if days is None else days
 
 
 _RETENTION_KEYS = {"days", "batch_rows", "overrides", "start_delay_seconds"}
@@ -195,7 +213,7 @@ def _delete_table_older_than(table: str, ts_col: str, cutoff: str, batch_rows: i
         time.sleep(_BATCH_PAUSE_SEC)
 
 
-def _delete_older_than(retention_days: int, now: datetime | None = None) -> dict[str, int]:
+def _delete_older_than(retention_days: float, now: datetime | None = None) -> dict[str, int]:
     """Delete rows older than ``retention_days`` from every retention table,
     respecting per-table overrides.
 
@@ -219,7 +237,7 @@ def _delete_older_than(retention_days: int, now: datetime | None = None) -> dict
         results[table] = deleted
         if deleted > 0:
             logger.info(
-                f"  {table}: deleted {deleted} rows (kept {table_days}d) "
+                f"  {table}: deleted {deleted} rows (kept {table_days:g}d) "
                 f"in {time.monotonic() - started:.1f}s"
             )
 
@@ -253,12 +271,102 @@ def _truncate_wal() -> None:
         logger.debug(f"WAL checkpoint after retention skipped: {e}")
 
 
-def check_db_size() -> bool:
-    """
-    Check if the live data in the SQLite DB exceeds the configured max size.
+def _max_size_mb() -> float:
+    """``monitoring_db.max_size_mb``; the ``SEEQL_DB_MAX_SIZE_MB`` env var wins."""
+    raw = os.environ.get(
+        "SEEQL_DB_MAX_SIZE_MB",
+        get_config().get("monitoring_db", {}).get("max_size_mb", DEFAULT_MAX_SIZE_MB),
+    )
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        logger.warning("Invalid max_size_mb %r; using %d", raw, DEFAULT_MAX_SIZE_MB)
+        return float(DEFAULT_MAX_SIZE_MB)
 
-    If it does, aggressively reduce retention (halving days each round)
-    until live data is under the limit or retention hits 1 day.
+
+def _history_days(now: datetime) -> float | None:
+    """Age in days of the oldest row in the tables that follow the default
+    retention (the ones the size guard shortens). None if they are empty.
+
+    One MIN() per table on its time index: cheap at any size.
+    """
+    oldest = None
+    with get_mon_reader() as conn:
+        for table, ts_col in RETENTION_TABLES.items():
+            if _override_days(table) is not None:
+                continue
+            value = conn.execute(f"SELECT MIN({ts_col}) FROM {table}").fetchone()[0]
+            try:
+                ts = datetime.fromisoformat(str(value)[:19]) if value else None
+            except ValueError:
+                ts = None
+            if ts is not None and (oldest is None or ts < oldest):
+                oldest = ts
+    if oldest is None:
+        return None
+    return max(0.0, (now - oldest).total_seconds() / 86400)
+
+
+def _size_guard(now: datetime, results: dict[str, int]) -> tuple[bool, float | None]:
+    """Shorten the default retention until live data fits ``max_size_mb``.
+
+    Once live data passes ``_SIZE_LOW_WATER`` of the limit, cut history back
+    to the days that hold that much: live bytes per day of history is
+    measured, not guessed, so a run removes about what the days since the
+    last run added and the kept history holds steady. A cut that frees less
+    than expected (sparse old history, size in tables with their own
+    retention) is re-estimated from the new size, at most
+    ``_MAX_GUARD_PASSES`` times. Never below one day, never above the
+    configured days; tables with their own retention are not shortened.
+
+    Adds its deletions to ``results``. Returns (live data within the limit,
+    the shortened retention in days or None if it did not cut).
+    """
+    configured = get_config().get("retention", {}).get("days", 90)
+    max_mb = _max_size_mb()
+    max_bytes = max_mb * 2**20
+    low_water = max_bytes * _SIZE_LOW_WATER
+    live = _live_data_bytes()
+    if live <= low_water:
+        return True, None
+
+    logger.info(
+        f"DB live data {live / 2**20:.1f} MB is over {_SIZE_LOW_WATER:.0%} of the "
+        f"{max_mb:g} MB limit; shortening retention to fit"
+    )
+    effective = None
+    for _ in range(_MAX_GUARD_PASSES):
+        history = _history_days(now)
+        if history is None:
+            break
+        target = math.floor(history * low_water / live * 10) / 10
+        target = max(_MIN_RETENTION_DAYS, min(float(configured), target))
+        if target >= history:
+            break  # at the one-day floor: nothing more to cut
+        for table, n in _delete_older_than(target, now).items():
+            if n < 0:
+                results[table] = -1
+            elif results.get(table, 0) >= 0:
+                results[table] = results.get(table, 0) + n
+        effective = target
+        live = _live_data_bytes()
+        logger.info(f"Size guard: kept {target:g} days, live data now {live / 2**20:.1f} MB")
+        if live <= max_bytes:
+            break
+
+    if live > max_bytes:
+        logger.error(
+            f"DB live data {live / 2**20:.1f} MB still exceeds the {max_mb:g} MB limit "
+            f"after shortening retention to {effective or configured:g} day(s)"
+        )
+        return False, effective
+    return True, effective
+
+
+def check_db_size(now: datetime | None = None) -> bool:
+    """
+    Check if the live data in the SQLite DB exceeds the configured max size,
+    shortening retention to fit if it does (see ``_size_guard``).
 
     Live data is page_count minus freelist pages: retention never VACUUMs, so
     the file keeps its size and freed pages are reused instead.
@@ -266,54 +374,34 @@ def check_db_size() -> bool:
     Returns True if the DB is within limits, False if it could not be
     brought under the limit.
     """
-    config = get_config()
-
-    # Env var wins over config
-    max_size_mb = int(os.environ.get(
-        "SEEQL_DB_MAX_SIZE_MB",
-        config.get("monitoring_db", {}).get("max_size_mb", 5000),
-    ))
-    max_size_bytes = max_size_mb * 1024 * 1024
-
-    db_path = _get_db_path()
-    if not db_path.exists():
+    if not _get_db_path().exists():
         return True
-
-    current_size = _live_data_bytes()
-    if current_size <= max_size_bytes:
-        return True
-
-    logger.warning(
-        f"DB live data {current_size / (1024*1024):.1f} MB exceeds limit of {max_size_mb} MB. "
-        f"Running aggressive retention cleanup."
-    )
-
-    # Start with configured retention, halve each round
-    retention_days = config.get("retention", {}).get("days", 90)
-
-    while current_size > max_size_bytes and retention_days > 1:
-        retention_days = max(1, retention_days // 2)
-        logger.warning(f"Aggressive cleanup: trimming to {retention_days} day(s) retention")
-        _delete_older_than(retention_days)
-        current_size = _live_data_bytes()
-        logger.info(f"DB live data after cleanup: {current_size / (1024*1024):.1f} MB")
-
-    _truncate_wal()
-
-    if current_size > max_size_bytes:
-        logger.error(
-            f"DB live data {current_size / (1024*1024):.1f} MB still exceeds limit of "
-            f"{max_size_mb} MB after aggressive cleanup with 1-day retention."
-        )
-        return False
-
-    return True
+    results: dict[str, int] = {}
+    ok, _ = _size_guard(now or datetime.now(timezone.utc).replace(tzinfo=None), results)
+    if any(n > 0 for n in results.values()):
+        _truncate_wal()
+    return ok
 
 
-def run_retention_cleanup() -> dict[str, int]:
+def retention_status() -> dict:
+    """The last run's outcome, cheap to read (e.g. for a health endpoint or
+    `seeql doctor`). Empty until the first run in this process.
+
+    ``effective_days`` is the cutoff applied to tables that follow the
+    default retention: ``configured_days``, or less when ``size_limited``.
+    ``history_days`` is the age of the oldest row now kept in those tables.
+    """
+    return dict(_status)
+
+
+def run_retention_cleanup(now: datetime | None = None) -> dict[str, int]:
     """
     Delete rows older than the configured retention period, respecting
     per-table overrides.
+
+    Then the size guard shortens the default retention if live data is near
+    ``monitoring_db.max_size_mb`` (see ``_size_guard``); the result is logged
+    and kept for ``retention_status()``.
 
     Deletes run in committed batches of ``retention.batch_rows`` (default
     10,000), releasing the writer lock between batches. The file is not
@@ -331,29 +419,59 @@ def run_retention_cleanup() -> dict[str, int]:
         logger.warning("Retention cleanup already running; skipping this run")
         return {}
     try:
-        return _run_retention_cleanup()
+        return _run_retention_cleanup(now)
     finally:
         _run_lock.release()
 
 
-def _run_retention_cleanup() -> dict[str, int]:
+def _run_retention_cleanup(now: datetime | None) -> dict[str, int]:
     config = get_config()
     retention_days = config.get("retention", {}).get("days", 90)
     _warn_ignored_retention_keys(config.get("retention", {}) or {})
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
 
     logger.info(
         f"Running retention cleanup: default {retention_days}d "
         f"(per-table overrides: {PER_TABLE_RETENTION_DAYS})"
     )
 
-    results = _delete_older_than(retention_days)
+    results = _delete_older_than(retention_days, now)
+    within_limit, shortened = (
+        _size_guard(now, results) if _get_db_path().exists() else (True, None))
     total_deleted = sum(n for n in results.values() if n > 0)
     if total_deleted:
         _truncate_wal()
 
     logger.info(f"Retention cleanup complete: {total_deleted} total rows deleted")
-
-    # Check DB size limits after normal cleanup
-    check_db_size()
-
+    _record_status(now, retention_days, shortened, within_limit)
     return results
+
+
+def _record_status(now: datetime, configured: float, shortened: float | None,
+                   within_limit: bool) -> None:
+    """Log the effective retention and keep it for retention_status()."""
+    effective = configured if shortened is None else shortened
+    try:
+        history = _history_days(now)
+        live_mb = _live_data_bytes() / 2**20
+    except Exception as e:
+        logger.debug(f"Retention status not recorded: {e}")
+        return
+    _status.clear()
+    _status.update(
+        ran_at=now.isoformat(),
+        configured_days=configured,
+        effective_days=effective,
+        size_limited=shortened is not None,
+        within_limit=within_limit,
+        history_days=None if history is None else round(history, 1),
+        live_mb=round(live_mb, 1),
+        max_size_mb=_max_size_mb(),
+    )
+    log = logger.warning if shortened is not None else logger.info
+    log(
+        f"Retention: effective retention {effective:g}d (configured {configured:g}d"
+        f"{', shortened to fit max_size_mb' if shortened is not None else ''}); "
+        f"oldest kept row {_status['history_days']}d old; live data {live_mb:.1f} MB "
+        f"of {_status['max_size_mb']:g} MB"
+    )
