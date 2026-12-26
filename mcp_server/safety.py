@@ -334,7 +334,10 @@ def wrap_tool(
             return _reject(str(e), "mcp_safety")
         except Exception as e:
             logger.exception(f"MCP tool {tool_name} raised: {e}")
-            return _reject(str(e), "tool_exception")
+            # MySQL errors quote statement text and values: mask them as
+            # the SQL itself is masked (agent.redact_sql_literals).
+            from agent.redact import maybe_redact_error
+            return _reject(maybe_redact_error(e), "tool_exception")
         finally:
             _unbind_server(token)
 

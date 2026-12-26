@@ -86,3 +86,54 @@ def maybe_redact(sql: str | None) -> str | None:
     is reloaded (or monkeypatched in tests) between calls."""
     enabled = get_config().get("agent", {}).get("redact_sql_literals", True)
     return redact_sql(sql) if enabled else sql
+
+
+# --- Error text -------------------------------------------------------------
+#
+# MySQL error messages quote statement text and values: a syntax error prints
+# the rest of the statement after `near '...'` (without escaping the quotes
+# inside it), "Duplicate entry '...'" prints the value. Returning `str(e)` to
+# the LLM or an MCP client put back exactly the literals redact_sql masks.
+
+# mysql.connector's "1064 (42000): " prefix: kept, it says what went wrong.
+_ERRNO_PREFIX = re.compile(r"^\s*\d{3,5}\s*(?:\([0-9A-Z]{5}\))?\s*:\s*")
+# An apostrophe inside an English contraction in MySQL's own message text
+# ("doesn't", "Can't"): not a quote.
+_CONTRACTION = re.compile(r"(?<=[A-Za-z])'(?=(?:t|s|re|ve|ll|d|m)\b)")
+_APOSTROPHE = "’"
+
+
+def redact_error(text: str | None) -> str | None:
+    """Mask literal values in database error text.
+
+    Quoting in MySQL error text is not balanced (the `near '...'` excerpt
+    is printed with its own quotes unescaped), so quote pairs can't be
+    trusted: everything from the first single quote to the last one becomes
+    '?' (to the end when there is only one). The rest goes through
+    redact_sql (double-quoted strings, numbers, emails, comments); the
+    errno/SQLSTATE prefix and the message wording are kept."""
+    if not text:
+        return text
+    m = _ERRNO_PREFIX.match(text)
+    prefix, body = (text[:m.end()], text[m.end():]) if m else ("", text)
+    if _APOSTROPHE not in body:
+        body = _CONTRACTION.sub(_APOSTROPHE, body)
+        restore = True
+    else:
+        restore = False  # the text has its own; leave both kinds as they are
+    first, last = body.find("'"), body.rfind("'")
+    if first != -1:
+        body = body[:first] + "'?'" + (body[last + 1:] if last > first else "")
+    body = redact_sql(body)
+    if restore:
+        body = body.replace(_APOSTROPHE, "'")
+    return prefix + body
+
+
+def maybe_redact_error(error) -> str:
+    """str(error) through redact_error when agent.redact_sql_literals is on
+    (default), for error text returned to the LLM or an MCP client. Logs
+    keep the raw text."""
+    text = str(error)
+    enabled = get_config().get("agent", {}).get("redact_sql_literals", True)
+    return redact_error(text) if enabled else text

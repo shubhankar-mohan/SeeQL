@@ -16,7 +16,7 @@ import re as _re_ident
 import time
 
 from agent import queries as Q
-from agent.redact import maybe_redact
+from agent.redact import maybe_redact, maybe_redact_error
 # MySQL error codes that are transient and worth retrying. Reuse the single
 # source of truth in collectors/base.py rather than duplicating the set (they
 # had drifted before; P1-18 spirit). Used by _run_live_query (P1-16): a
@@ -485,7 +485,8 @@ def execute_tool(name: str, input_data: dict) -> str:
         out = json.dumps(result, default=str)
     except Exception as e:
         logger.error(f"Tool {name} failed: {e}")
-        out = json.dumps({"error": str(e)})
+        # MySQL errors quote statement text and values; mask them like SQL.
+        out = json.dumps({"error": maybe_redact_error(e)})
 
     # Cap the serialized result so a single tool call can't flood the LLM's
     # context window (P1-14). This is advisory context the model reasons
@@ -571,7 +572,7 @@ def _tool_run_explain(input_data: dict) -> dict:
                     "explain": json.loads(explain_json),
                 }
     except Exception as e:
-        return {"error": f"EXPLAIN failed: {e}", "source": "live"}
+        return {"error": f"EXPLAIN failed: {maybe_redact_error(e)}", "source": "live"}
 
     return {"error": "No EXPLAIN result", "source": "live"}
 
@@ -615,7 +616,7 @@ def _tool_get_table_schema(input_data: dict) -> dict:
             if result:
                 return {"source": "live", "create_statement": result[1]}
     except Exception as e:
-        return {"error": f"Failed to get schema: {e}", "source": "live"}
+        return {"error": f"Failed to get schema: {maybe_redact_error(e)}", "source": "live"}
 
     return {"error": f"Table {schema_name}.{table_name} not found", "source": "live"}
 
@@ -1017,7 +1018,7 @@ def _tool_explain_query(input_data: dict) -> dict:
                     "explain": json.loads(explain_json),
                 }
     except Exception as e:
-        return {"error": f"EXPLAIN failed: {e}"}
+        return {"error": f"EXPLAIN failed: {maybe_redact_error(e)}"}
 
     return {"error": "No EXPLAIN result"}
 
