@@ -6,7 +6,9 @@ from datetime import datetime
 
 from fastapi import APIRouter, Query as QueryParam
 from api.digest_window import increases, latest_in_window, regressions, window_totals
-from api.query_helpers import parse_time_range, query_rows, query_single, resolve_server_id
+from api.query_helpers import (
+    cached_window_read, parse_time_range, query_rows, query_single, resolve_server_id,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["dashboard-api"])
@@ -84,7 +86,9 @@ def queries_top(
             "a.digest", ":start", ":end", "AND +server_id = :sid" if server else "")}
         ORDER BY a.{sort_col} DESC, a.digest
     """
-    return query_rows(sql, params)
+    key = {"range": range, "from": from_ts, "to": to_ts, "sort": sort_col, "limit": limit,
+           "server": server, "schema": schema, "table": table}
+    return cached_window_read("queries_top", start, end, key, lambda: query_rows(sql, params))
 
 
 @router.get("/queries/{digest}/trend")

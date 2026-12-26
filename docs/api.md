@@ -98,6 +98,10 @@ Most query endpoints accept:
 - `schema=<name>&table=<name>` — filter (approximate for lock queries)
 - `limit=<n>` — row cap
 
+`/api/v1/queries/top` and `/dashboard/queries` keep the result for a
+window of 7 days or more for 60 seconds (per parameter set and server), so
+repeated views of a long window do not re-read every snapshot in it.
+
 The `/api/v1/metrics/*` series return about 500 points each, whatever the
 window: a window with more snapshots is cut into 500 equal time buckets.
 QPS is the bucket's average, thread counts its peak, and cumulative

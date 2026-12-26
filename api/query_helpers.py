@@ -3,6 +3,7 @@
 import sqlite3
 import logging
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -105,6 +106,54 @@ def parse_time_range(
 #     stored format; wrapping the column in a function hides it from the index
 #   * write GROUP BY +digest; with a plain GROUP BY digest, SQLite walks the
 #     whole (digest, snapshot_time) index to avoid a sort, ignoring the window
+
+
+# Results of reads over a window of LONG_WINDOW or more (the Queries page and
+# /api/v1/queries/top at 7d/30d aggregate every snapshot in it, the slowest
+# reads the dashboard makes) are kept for CACHE_TTL seconds: two views a
+# minute apart show the same numbers. Keyed by the caller's name, every
+# parameter (the preset or custom bounds, not the now-relative start/end)
+# and the monitoring DB; one thread computes a missing entry while others
+# asking for it wait, so a burst of requests runs the read once.
+CACHE_TTL = 60.0
+LONG_WINDOW = timedelta(days=7)
+_CACHE_MAX = 64
+_clock = time.monotonic
+_cache: dict = {}
+_cache_locks: dict = {}
+_cache_guard = threading.Lock()
+
+
+def cached_window_read(name: str, start: str, end: str, params: dict, compute):
+    """compute(), or its result from the last CACHE_TTL seconds when the
+    window [start, end] is LONG_WINDOW or more. `params` must name every
+    input of compute() other than start/end (range or from/to, server, ...)."""
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) < LONG_WINDOW:
+        return compute()
+    key = (name, str(Path(get_mon_db_config()["path"])), _generation,
+           tuple(sorted(params.items())))
+    with _cache_guard:
+        hit = _cache.get(key)
+        if hit and hit[0] > _clock():
+            return hit[1]
+        key_lock = _cache_locks.setdefault(key, threading.Lock())
+    with key_lock:
+        with _cache_guard:
+            hit = _cache.get(key)
+            if hit and hit[0] > _clock():
+                return hit[1]
+        value = compute()
+        with _cache_guard:
+            now = _clock()
+            for k in [k for k, (expiry, _) in _cache.items() if expiry <= now]:
+                del _cache[k]
+                _cache_locks.pop(k, None)
+            while len(_cache) >= _CACHE_MAX:
+                oldest = min(_cache, key=lambda k: _cache[k][0])
+                del _cache[oldest]
+                _cache_locks.pop(oldest, None)
+            _cache[key] = (now + CACHE_TTL, value)
+        return value
 
 
 def query_rows(sql: str, params: tuple = ()) -> list[dict]:

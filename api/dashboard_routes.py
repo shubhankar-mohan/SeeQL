@@ -5,7 +5,8 @@ import logging
 from fastapi import APIRouter, Request, Query as QueryParam
 from fastapi.responses import HTMLResponse
 from api.query_helpers import (
-    query_rows, query_single, resolve_server_id, get_all_servers_for_ui, has_query_data,
+    cached_window_read, query_rows, query_single, resolve_server_id, get_all_servers_for_ui,
+    has_query_data,
 )
 from api.digest_window import (
     increases, latest_in_window, regressions as regressions_sql, window_totals,
@@ -179,6 +180,22 @@ def dashboard_queries(request: Request, range: str = "24h", sort: str = "total_t
     allowed_sorts = {"total_time_sec", "avg_time_sec", "exec_count", "rows_examined", "full_scans"}
     sort_col = sort if sort in allowed_sorts else "total_time_sec"
 
+    # 7d/30d windows are kept for a minute (api/query_helpers.py).
+    data = cached_window_read(
+        "dashboard_queries", start, end, {"range": range, "sort": sort_col, "pg": pg, "sid": sid},
+        lambda: _queries_page_data(start, end, sid, sort_col, pg))
+    return request.app.state.templates.TemplateResponse(request, "dashboard/queries.html", {
+        "request": request,
+        **data,
+        "current_range": range,
+        "current_sort": sort_col,
+        "page": "queries",
+        **_server_context(request, server),
+    })
+
+
+def _queries_page_data(start: str, end: str, sid: str, sort_col: str, pg: int) -> dict:
+    """The Queries page's rows, page numbers and regression digests."""
     # Count total
     total_row = query_single("""
         SELECT COUNT(DISTINCT digest) as cnt
@@ -210,19 +227,8 @@ def dashboard_queries(request: Request, range: str = "24h", sort: str = "total_t
             "AND server_id = :sid", min_factor="3.0", min_recent_avg="0.01", limit=None)})
     """, {"sid": sid})
     regression_digests = {r["digest"] for r in regressions}
-
-    return request.app.state.templates.TemplateResponse(request, "dashboard/queries.html", {
-        "request": request,
-        "queries": queries,
-        "regression_digests": regression_digests,
-        "current_range": range,
-        "current_sort": sort_col,
-        "page": "queries",
-        "pg": pg,
-        "total_pages": total_pages,
-        "total_count": total_count,
-        **_server_context(request, server),
-    })
+    return {"queries": queries, "regression_digests": regression_digests, "pg": pg,
+            "total_pages": total_pages, "total_count": total_count}
 
 
 @router.get("/dashboard/locks", response_class=HTMLResponse)
