@@ -221,6 +221,12 @@ Each call consumes one slot from `budget.live_calls_per_session`.
 When a gate is off, the tool call returns a structured error (`rejected_by:
 mcp_safety`) so the LLM naturally backs off.
 
+`seeql_trigger_investigation` follows the same limits as an inbound webhook
+alert: `server` must be an active, configured server (or a Cloud SQL
+server's `project:instance` id; omitted means the primary), and the call is
+refused while that server has `investigator.max_concurrent_per_server` open
+investigations. A refused trigger stores nothing.
+
 ## Resources
 
 Resources are read-without-a-tool-call. The client can pull these
