@@ -73,7 +73,8 @@ state report is a Markdown document with three sections:
 1. **Current state** — top queries, lock waits, buffer pool, threads,
    GCP metrics
 2. **Changes since last analysis** — new query fingerprints, DDL
-   changes, regressions, deadlocks
+   changes (the 50 most recent, with the total count; table and change
+   type only, no DDL text), regressions, deadlocks
 3. **Historical context** — 7-day baselines, daily avg trends
 
 Plus a "Recent incidents" block (introduced with incident replay) so

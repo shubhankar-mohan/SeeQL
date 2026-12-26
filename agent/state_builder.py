@@ -172,13 +172,24 @@ def _build_current_state(conn, long_txn_sec: int, server_id: str) -> dict:
     return state
 
 
+# Most DDL changes listed in the state report; the rest are counted.
+_MAX_DDL_CHANGES = 50
+
+
 def _build_changes(conn, since: str, regression_threshold: float, min_recent_avg: float, server_id: str) -> dict:
     changes = {}
     sid = server_id
 
-    # DDL changes
-    rows = conn.execute(Q.RECENT_DDL_CHANGES, (since, sid)).fetchall()
+    # DDL changes: the most recent _MAX_DDL_CHANGES plus the total, so a
+    # `since` months back can't put thousands of rows into the prompt.
+    rows = conn.execute(Q.RECENT_DDL_CHANGES, (since, sid, _MAX_DDL_CHANGES)).fetchall()
     changes["ddl_changes"] = [dict(r) for r in rows]
+    if len(rows) < _MAX_DDL_CHANGES:
+        changes["ddl_changes_total"] = len(rows)
+    else:
+        changes["ddl_changes_total"] = conn.execute(
+            Q.RECENT_DDL_CHANGES_COUNT, (since, sid)
+        ).fetchone()[0]
 
     # New query fingerprints
     rows = conn.execute(Q.NEW_QUERY_FINGERPRINTS, (sid, sid)).fetchall()
@@ -446,7 +457,9 @@ def _render_markdown(report: StateReport) -> str:
 
     ddl = ch.get("ddl_changes", [])
     if ddl:
-        lines.append(f"### DDL Changes: {len(ddl)}")
+        total = ch.get("ddl_changes_total") or len(ddl)
+        shown = f" (showing the {len(ddl)} most recent)" if total > len(ddl) else ""
+        lines.append(f"### DDL Changes: {total}{shown}")
         for d in ddl:
             lines.append(f"- `{d['table_schema']}`.`{d['table_name']}` — {d['change_type']} change at {d['detected_at']}")
         lines.append("")

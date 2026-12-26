@@ -103,12 +103,23 @@ LIMIT 1
 
 # --- Trend / Changes ---
 
+# The most recent DDL changes only (LIMIT ?), without the DDL text: `since`
+# is the last stored analysis, which can be months back. The total comes
+# from RECENT_DDL_CHANGES_COUNT.
 RECENT_DDL_CHANGES = """
-SELECT detected_at, table_schema, table_name, change_type, new_ddl
+SELECT detected_at, table_schema, table_name, change_type
 FROM ddl_changes
 WHERE detected_at >= ?
   AND server_id = ?
 ORDER BY detected_at DESC
+LIMIT ?
+"""
+
+RECENT_DDL_CHANGES_COUNT = """
+SELECT COUNT(*)
+FROM ddl_changes
+WHERE detected_at >= ?
+  AND server_id = ?
 """
 
 NEW_QUERY_FINGERPRINTS = """

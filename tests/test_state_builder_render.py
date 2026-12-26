@@ -341,3 +341,50 @@ class TestStateBuilderGoldenRender:
             "- digest=`0xREGRESSED0001` `SELECT * FROM sessions WHERE token = ?`: "
             "30d ago=0.0200s → today=0.6000s"
         ) in md
+
+
+class TestDdlChangesAreBounded:
+    """The state report listed every DDL change since the last stored
+    analysis. When that is long ago (or never), months of DDL went into the
+    prompt: 2,701 lines at 180 days, and the full new CREATE TABLE text of
+    each in to_dict() (about 2.5 MB through seeql_get_state_report)."""
+
+    def test_most_recent_ddl_listed_with_total_and_no_ddl_text(self, state_builder_db):
+        conn, _ = state_builder_db
+        now = datetime.now(timezone.utc)
+        big_ddl = "CREATE TABLE `t` (\n" + ",\n".join(f"  `c{i}` int" for i in range(200)) + "\n)"
+        conn.executemany(
+            "INSERT INTO ddl_changes (detected_at, server_id, table_schema, table_name, "
+            "change_type, new_ddl) VALUES (?, 'default', 'shop', ?, 'schema', ?)",
+            [(_iso(now - timedelta(hours=i)), f"table_{i}", big_ddl) for i in range(300)],
+        )
+        conn.commit()
+
+        with patch("alerting.anomaly.detect_anomalies", return_value=[]):
+            report = build_state_report(since=_iso(now - timedelta(days=30)), server_id="default")
+
+        ddl = report.changes["ddl_changes"]
+        assert len(ddl) == 50
+        assert report.changes["ddl_changes_total"] == 300
+        assert ddl[0]["table_name"] == "table_0"  # newest first
+        assert all("new_ddl" not in d for d in ddl)
+        assert "CREATE TABLE" not in str(report.to_dict())
+
+        md = report.to_markdown()
+        assert "### DDL Changes: 300 (showing the 50 most recent)" in md
+        assert md.count("change at ") == 50
+
+    def test_small_ddl_list_unchanged(self, state_builder_db):
+        conn, _ = state_builder_db
+        now = datetime.now(timezone.utc)
+        conn.execute(
+            "INSERT INTO ddl_changes (detected_at, server_id, table_schema, table_name, "
+            "change_type, new_ddl) VALUES (?, 'default', 'shop', 'orders', 'index', 'x')",
+            (_iso(now - timedelta(minutes=5)),),
+        )
+        conn.commit()
+        with patch("alerting.anomaly.detect_anomalies", return_value=[]):
+            report = build_state_report(since=_iso(now - timedelta(hours=1)), server_id="default")
+        assert report.changes["ddl_changes_total"] == 1
+        md = report.to_markdown()
+        assert "### DDL Changes: 1\n" in md
