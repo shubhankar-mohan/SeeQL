@@ -286,8 +286,10 @@ def _run_medium():
 def _run_anomaly_pipeline(server_id: str):
     """Detect anomalies, persist them, and group them into incident windows.
 
-    The detection call is cached (see alerting.anomaly._detect_cache) so the
-    subsequent evaluate_anomaly() call in _run_alerts() is free.
+    Detection always does a fresh baseline pass here (max_age_seconds=0) and
+    caches it per server (see alerting.anomaly._detect_cache); the
+    anomaly_detection rule in the _run_alerts("medium") that follows reuses
+    it instead of querying again.
     """
     try:
         from alerting.anomaly import detect_anomalies
@@ -298,7 +300,7 @@ def _run_anomaly_pipeline(server_id: str):
         return
 
     try:
-        results = detect_anomalies(server_id=server_id)
+        results = detect_anomalies(server_id=server_id, max_age_seconds=0)
     except Exception as e:
         logger.warning(f"Anomaly detection failed for {server_id}: {e}")
         return

@@ -20,6 +20,7 @@ are active in METRIC_CONFIGS.)
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -33,19 +34,28 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Per-cycle cache (Phase 1.2)
 # ---------------------------------------------------------------------------
-# detect_anomalies() is called from two places every medium loop:
-#   1. agent/state_builder.py — to render anomalies into the state report
-#   2. alerting/engine.py via evaluate_anomaly() — to fire anomaly alerts
-# Computing baselines twice per cycle is wasted work. The cache key combines
-# server_id + z-threshold + the current wall-clock minute, so a cycle sees
-# the same result and the next cycle sees fresh computation.
-_detect_cache: dict[tuple, list] = {}
+# detect_anomalies() is called twice every medium loop:
+#   1. scheduler.runner's anomaly pipeline (no z override) — persists events
+#   2. the anomaly_detection alert rule, evaluate_anomaly() (z override)
+# A full baseline pass costs tens of millions of SQLite VM steps on months of
+# history, so it is done once. What is cached is the z-independent part —
+# each metric's Baseline, per server — and each caller's thresholds are
+# applied on top. (The cache used to hold finished results keyed on the z
+# override, so the rule never reused the pipeline's pass.) An entry is
+# reused for half a medium-loop interval: long enough for the alert pass
+# that follows the pipeline, short enough that the next cycle recomputes.
+_detect_cache: dict[str, tuple[float, dict]] = {}
 _cache_lock = threading.Lock()
+_clock = time.monotonic
 
 
-def _cache_key(server_id: str, z_override: float | None) -> tuple:
-    minute = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")
-    return (server_id, z_override, minute)
+def _cache_ttl_seconds() -> float:
+    try:
+        from config import get_config
+        medium = float((get_config().get("intervals") or {}).get("medium_loop", 300))
+    except Exception:
+        medium = 300.0
+    return medium / 2
 
 
 def _clear_cache():
@@ -659,17 +669,36 @@ def _apply_cpu_floor(severity: str, current_value: float | None, floor: float = 
     return severity
 
 
-def _detect_anomalies_uncached(
+def _baselines(server_id: str, max_age_seconds: float | None) -> dict:
+    """{metric: Baseline or None} for one server, from the cache when the
+    entry is younger than `max_age_seconds` (default: _cache_ttl_seconds();
+    0 forces a fresh pass)."""
+    ttl = _cache_ttl_seconds() if max_age_seconds is None else max_age_seconds
+    now = _clock()
+    with _cache_lock:
+        hit = _detect_cache.get(server_id)
+    if hit is not None and now - hit[0] < ttl:
+        return hit[1]
+    baselines = {
+        metric_name: compute_baseline(metric_name, config, server_id=server_id)
+        for metric_name, config in METRIC_CONFIGS.items()
+    }
+    with _cache_lock:
+        _detect_cache[server_id] = (now, baselines)
+    return baselines
+
+
+def _classify(
     server_id: str,
+    baselines: dict,
     z_threshold_override: float | None,
 ) -> list[AnomalyResult]:
-    """The uncached version of detect_anomalies — call through the public
-    function so the per-cycle cache applies."""
+    """Apply each metric's thresholds (or the override) to its baseline."""
     anomalies = []
     ts = datetime.now(timezone.utc).isoformat()
 
     for metric_name, config in METRIC_CONFIGS.items():
-        baseline = compute_baseline(metric_name, config, server_id=server_id)
+        baseline = baselines.get(metric_name)
         if baseline is None:
             continue
 
@@ -731,31 +760,18 @@ def _detect_anomalies_uncached(
 def detect_anomalies(
     server_id: str | None = None,
     z_threshold_override: float | None = None,
+    max_age_seconds: float | None = None,
 ) -> list[AnomalyResult]:
     """
     Run anomaly detection across all configured metrics for a specific server.
 
-    Results are cached per (server_id, z_override, cycle_minute) — back-to-back
-    calls in the same wall-clock minute return the same list, so state_builder
-    and the alert engine can each call this without duplicate baseline queries.
+    Baselines are cached per server (see _detect_cache): a call within half a
+    medium-loop interval of the last pass reuses it and only re-applies the
+    thresholds, so the alert rule after the pipeline costs no queries.
+    `max_age_seconds=0` forces a fresh pass (the pipeline does).
     """
     sid = _resolve_server_id(server_id)
-    key = _cache_key(sid, z_threshold_override)
-
-    with _cache_lock:
-        cached = _detect_cache.get(key)
-        if cached is not None:
-            return cached
-
-    results = _detect_anomalies_uncached(sid, z_threshold_override)
-
-    with _cache_lock:
-        # Trim old cache entries to keep memory bounded
-        if len(_detect_cache) > 32:
-            _detect_cache.clear()
-        _detect_cache[key] = results
-
-    return results
+    return _classify(sid, _baselines(sid, max_age_seconds), z_threshold_override)
 
 
 # ---------------------------------------------------------------------------
@@ -766,7 +782,9 @@ def evaluate_anomaly(rule_config: dict, server_id: str | None = None) -> Alert |
     """
     Alert rule: fire if any metric has a statistical anomaly.
 
-    Integrates with the existing alerting engine via RULE_EVALUATORS.
+    Integrates with the existing alerting engine via RULE_EVALUATORS. Runs in
+    the medium loop right after the anomaly pipeline and reuses that pass's
+    baselines (see _detect_cache), applying its own z_threshold.
     """
     sid = _resolve_server_id(server_id)
     z_threshold = rule_config.get("z_threshold", 3.0)

@@ -623,3 +623,54 @@ class TestStaleCurrentValueIgnored:
         self._age_current_rows(anomaly_db, minutes=20)
         b = compute_baseline("threads_running", METRIC_CONFIGS["threads_running"])
         assert b is not None and b.current == 50
+
+
+class TestRuleReusesPipelineDetection:
+    """The anomaly rule passes z_threshold=3.0 and the pipeline passes no
+    override; the cache was keyed on the override, so the rule never reused
+    the pipeline's result and recomputed every baseline (and it also ran on
+    every fast loop). Baselines are z-independent: cache those per server
+    and apply each caller's thresholds on top."""
+
+    def _spy(self):
+        from unittest import mock
+        import alerting.anomaly as anomaly
+        return mock.patch.object(anomaly, "compute_baseline", autospec=True,
+                                 side_effect=anomaly.compute_baseline)
+
+    def test_rule_after_pipeline_computes_no_baseline(self, anomaly_db):
+        from alerting.anomaly import METRIC_CONFIGS, detect_anomalies, evaluate_anomaly
+        with self._spy() as spy:
+            found = detect_anomalies("default", max_age_seconds=0)  # the pipeline
+            assert found
+            assert evaluate_anomaly({"z_threshold": 3.0}, "default") is not None
+        assert spy.call_count == len(METRIC_CONFIGS)
+
+    def test_rule_threshold_still_applies_to_reused_baselines(self, anomaly_db):
+        from alerting.anomaly import detect_anomalies, evaluate_anomaly
+        with self._spy() as spy:
+            assert detect_anomalies("default", max_age_seconds=0)
+            calls = spy.call_count
+            assert evaluate_anomaly({"z_threshold": 1000.0}, "default") is None
+            assert spy.call_count == calls
+
+    def test_pipeline_always_recomputes(self, anomaly_db):
+        from alerting.anomaly import METRIC_CONFIGS, detect_anomalies
+        with self._spy() as spy:
+            detect_anomalies("default", max_age_seconds=0)
+            detect_anomalies("default", max_age_seconds=0)
+        assert spy.call_count == 2 * len(METRIC_CONFIGS)
+
+    def test_next_cycle_recomputes(self, anomaly_db, monkeypatch):
+        import alerting.anomaly as anomaly
+        config_module._config["intervals"]["medium_loop"] = 300
+        t = [1000.0]
+        monkeypatch.setattr(anomaly, "_clock", lambda: t[0])
+        with self._spy() as spy:
+            anomaly.detect_anomalies("default")
+            t[0] += 60   # same cycle: reused
+            anomaly.detect_anomalies("default", z_threshold_override=3.0)
+            assert spy.call_count == len(anomaly.METRIC_CONFIGS)
+            t[0] += 300  # next cycle: recomputed
+            anomaly.detect_anomalies("default", z_threshold_override=3.0)
+            assert spy.call_count == 2 * len(anomaly.METRIC_CONFIGS)

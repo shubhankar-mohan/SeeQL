@@ -4,9 +4,12 @@ SeeQL ships **7 deterministic rules** plus **1 statistical anomaly
 detection rule** = 8 configured. All are individually toggleable,
 tunable, and per-channel routable.
 
-Evaluation runs at the end of every medium loop (default every 5 min).
-Firings land in `alerts` and optionally fan out to Slack, a generic
-webhook, or the log.
+Each rule is evaluated after the loop that collects its data:
+`lock_cascade` after every fast loop (default every 30 s), the other rules
+after every medium loop (default every 5 min). `anomaly_detection` reuses
+the baselines the medium loop's anomaly pipeline just computed, so it adds
+no queries. Firings land in `alert_history` and optionally fan out to
+Slack, a generic webhook, or the log.
 
 ## Rule catalog
 

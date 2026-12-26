@@ -350,3 +350,20 @@ try:
     RULE_EVALUATORS["anomaly_detection"] = evaluate_anomaly
 except ImportError:
     pass
+
+# The scheduler loop after which each rule is evaluated: the loop that
+# collects its data. The scheduler calls evaluate("fast") every 30 s and
+# evaluate("medium") every 5 min; a rule over medium-loop data gains nothing
+# from ten evaluations between two collections, and anomaly_detection costs a
+# baseline pass when it is not reusing the pipeline's. ddl_change reads what
+# the slow loop writes (there is no slow-loop alert pass).
+RULE_LOOPS = {
+    "lock_cascade": "fast",            # lock_wait_snapshots
+    "threads_running_spike": "medium",  # global_status_snapshots
+    "query_regression": "medium",      # query_digest_snapshots
+    "ddl_change": "medium",            # ddl_changes (slow loop)
+    "high_cpu": "medium",              # gcp_metric_snapshots
+    "high_memory": "medium",           # gcp_metric_snapshots
+    "deadlock_detected": "medium",     # innodb_status_snapshots
+    "anomaly_detection": "medium",     # after the medium loop's anomaly pipeline
+}

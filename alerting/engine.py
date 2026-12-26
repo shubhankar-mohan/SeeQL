@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from alerting.models import Alert
-from alerting.rules import RULE_EVALUATORS
+from alerting.rules import RULE_EVALUATORS, RULE_LOOPS
 from alerting.channels import AlertChannel, LogChannel, SlackChannel, WebhookChannel
 from config import get_config
 from storage.connection import get_mon_connection, get_mon_reader
@@ -98,14 +98,16 @@ def _build_channels(config: dict) -> dict[str, AlertChannel]:
     return channels
 
 
-def evaluate(loop_name: str = "fast") -> list[Alert]:
+def evaluate(loop_name: str | None = None) -> list[Alert]:
     """
-    Evaluate all enabled alert rules across all servers and dispatch fired
+    Evaluate the enabled alert rules across all servers and dispatch fired
     alerts.
 
     Args:
-        loop_name: Which loop just completed ("fast" or "medium").
-                   Used to select which rules to evaluate.
+        loop_name: Which loop just completed ("fast" or "medium"). Only the
+                   rules RULE_LOOPS assigns to that loop are evaluated (a rule
+                   missing from it runs on "medium"). None evaluates every
+                   rule.
 
     Returns:
         List of alerts that were fired across all servers.
@@ -144,6 +146,8 @@ def evaluate(loop_name: str = "fast") -> list[Alert]:
     for server in servers:
         sid = server.server_id
         for rule_name, evaluator in RULE_EVALUATORS.items():
+            if loop_name is not None and RULE_LOOPS.get(rule_name, "medium") != loop_name:
+                continue
             rule_cfg = rules_config.get(rule_name, {})
             if not rule_cfg.get("enabled", True):
                 continue

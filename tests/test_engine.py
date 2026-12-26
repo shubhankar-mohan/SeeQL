@@ -375,3 +375,33 @@ class TestDeliveryRetry(_EngineTestBase):
             assert self.engine._pending["lock_cascade:default"].alert is fired[0] is not first
         finally:
             self._teardown()
+
+
+class TestRulesRunOnTheirLoop(_EngineTestBase):
+    """evaluate(loop_name) ignored loop_name, so every rule ran after every
+    30 s fast loop as well as every medium loop -- including
+    anomaly_detection, a full baseline pass per call. A rule now runs on the
+    loop that collects its data: lock_cascade (lock waits) on the fast loop,
+    the rest on the medium loop."""
+
+    def test_fast_runs_lock_rules_and_medium_runs_the_rest(self, tmp_path, test_config, monkeypatch):
+        self._setup(tmp_path, test_config, rule_channels=["log"])
+        test_config["alerting"]["rules"]["high_cpu"] = {
+            "enabled": True, "threshold": 0.85, "cooldown_minutes": 15, "channels": ["log"]}
+        conn = sqlite3.connect(str(self._db))
+        conn.execute(
+            "INSERT INTO gcp_metric_snapshots (snapshot_time, server_id, metric_name, metric_type, value) "
+            "VALUES (strftime('%Y-%m-%dT%H:%M:%f','now'), 'default', 'cpu_utilization', 'gauge', 0.95)")
+        conn.commit()
+        conn.close()
+        try:
+            assert [a.rule_name for a in self.engine.evaluate("fast")] == ["lock_cascade:default"]
+            assert [a.rule_name for a in self.engine.evaluate("medium")] == ["high_cpu:default"]
+        finally:
+            self._teardown()
+
+    def test_every_rule_has_a_loop(self):
+        from alerting.rules import RULE_EVALUATORS, RULE_LOOPS
+        assert set(RULE_LOOPS) == set(RULE_EVALUATORS)
+        assert set(RULE_LOOPS.values()) <= {"fast", "medium"}
+        assert RULE_LOOPS["anomaly_detection"] == "medium"
