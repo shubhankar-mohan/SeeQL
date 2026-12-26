@@ -285,6 +285,7 @@ mcp:
   allow_trigger: false                # Fine-grain: seeql_trigger_investigation
   allow_abort: false                  # Fine-grain: seeql_abort_investigation
   allow_explain_query: false          # Fine-grain: seeql_explain_query (arbitrary EXPLAIN)
+  max_response_bytes: 65536           # Cap per tool response (JSON); larger results are cut with a _truncated marker. 0 = no cap
   budget:
     live_calls_per_session: 30
     explain_calls_per_session: 5

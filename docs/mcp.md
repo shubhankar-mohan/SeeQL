@@ -114,6 +114,7 @@ mcp:
   allow_trigger: false                # Fine-grain: seeql_trigger_investigation
   allow_abort: false                  # Fine-grain: seeql_abort_investigation
   allow_explain_query: false          # Fine-grain: seeql_explain_query
+  max_response_bytes: 65536           # Cap per tool response; 0 = no cap
   budget:
     live_calls_per_session: 30        # How many live-MySQL tool calls the client may make
     explain_calls_per_session: 5      # Hard cap on arbitrary EXPLAIN
@@ -124,6 +125,31 @@ mcp:
     auth: "bearer"                    # bearer | none
     auth_token: "${SEEQL_MCP_TOKEN}"  # env-var-substituted
 ```
+
+### Response size
+
+Every tool response is capped at `mcp.max_response_bytes` (default 64 KB of
+JSON, about 16k tokens). A larger result is cut to fit and says so: a JSON
+object gets a leading `_truncated` field (original size, the cap, and a
+hint to narrow the request), and a list keeps its leading items and ends
+with a `{"_truncated": {...}}` item carrying `items_shown` and
+`items_total`. Set it to `0` to turn the cap off.
+
+Some tools are also bounded at the source:
+
+- `seeql_replay_window` accepts windows of at most 24 hours.
+- Replay timelines are sampled evenly across the window (at most 100
+  anomalies, 50 lock waits, 50 DDL changes, 20 deadlocks, 10
+  `Threads_running` samples) with a line stating how many rows were left
+  out. The replay tools return `timeline_md` and `analysis_md`; the
+  rendered markdown is only in the `seeql://incidents/{id}/replay.md`
+  resource.
+- `seeql_get_recent_ddl_changes` and the `recent_ddl` rows of
+  `seeql_find_missing_index_candidates` list `indexes_added` /
+  `indexes_dropped` instead of the full old/new `CREATE TABLE` text (use
+  `seeql_get_table_schema` for the current DDL).
+- `seeql_find_missing_index_candidates` de-duplicates `suspect_digests` and
+  keeps the first 20 (`suspect_digests_dropped` says how many were cut).
 
 ## Tool surface
 
@@ -138,7 +164,7 @@ mcp:
 | `seeql_list_incidents` | Gap-clustered anomaly windows. |
 | `seeql_get_incident` | Window + constituent anomaly events. |
 | `seeql_replay_incident` | Chronological timeline + optional LLM RCA. |
-| `seeql_replay_window` | Same, for arbitrary time ranges. |
+| `seeql_replay_window` | Same, for an arbitrary window of up to 24 hours. |
 | `seeql_top_queries` | Top-N digests by total_time / avg / ratio / rows. |
 | `seeql_get_query_history` | Per-digest trend + latest cached EXPLAIN. |
 | `seeql_run_explain` | Cached EXPLAIN for a digest. |
@@ -147,7 +173,7 @@ mcp:
 | `seeql_get_table_schema` | Cached DDL with live fallback. |
 | `seeql_list_unused_indexes` | Latest `sys.schema_unused_indexes` snapshot. |
 | `seeql_list_redundant_indexes` | Latest `sys.schema_redundant_indexes` snapshot. |
-| `seeql_get_recent_ddl_changes` | DDL history for correlation. |
+| `seeql_get_recent_ddl_changes` | DDL history for correlation (index names added/dropped). |
 | `seeql_get_lock_graph` | Recent lock + txn snapshot. |
 | `seeql_get_recent_analyses` | Agent's prior findings (check this first). |
 

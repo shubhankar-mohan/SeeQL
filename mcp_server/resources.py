@@ -78,7 +78,7 @@ def register(mcp) -> None:
     )
     def incident_replay_resource(incident_id: int) -> str:
         from mcp_server.tools.replay import _replay_incident_impl
-        data = _replay_incident_impl(incident_id)
+        data = _replay_incident_impl(incident_id, with_markdown=True)
         if "error" in data:
             return f"# Error\n\n{data['error']}\n"
         return data.get("markdown") or ""

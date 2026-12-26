@@ -19,6 +19,10 @@ Four complementary guards:
 4. **Rate limiter** — per-tool-name token bucket to stop a runaway Claude
    loop from hammering any single tool (including snapshot tools).
 
+5. **Response cap** — every tool result is cut to `mcp.max_response_bytes`
+   (default 64 KB of JSON) with an explicit `_truncated` marker, so one call
+   can't push megabytes into the client's context or memory.
+
 All guards return structured error messages the MCP client sees as normal
 tool errors — the LLM naturally backs off, same pattern `agent.tools`
 already uses for other tool failures.
@@ -26,6 +30,7 @@ already uses for other tool failures.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -61,6 +66,10 @@ ACTION_TOOLS: set[str] = {
 # read-only session can keep reading cached plans.
 _CACHE_FIRST_TOOLS: set[str] = {"seeql_run_explain", "seeql_get_table_schema"}
 
+# Default cap on one tool response, measured as indented JSON (the form
+# FastMCP sends as text content). About 16k tokens.
+DEFAULT_MAX_RESPONSE_BYTES = 64 * 1024
+
 
 # ---------------------------------------------------------------------------
 # MCPSafety — single object, constructed once per server instance
@@ -78,6 +87,7 @@ class MCPSafety:
     allow_trigger: bool = False
     allow_abort: bool = False
     allow_explain_query: bool = False
+    max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES
 
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
     _live_used: int = field(default=0, init=False)
@@ -209,6 +219,7 @@ class MCPSafety:
                 "allow_explain_query": self.allow_explain_query,
                 "allowed_servers": list(self.allowed_servers),
                 "tools_per_minute": self.tools_per_minute,
+                "max_response_bytes": self.max_response_bytes,
                 "session_age_seconds": int(time.monotonic() - self._session_started_at),
             }
 
@@ -267,7 +278,7 @@ def wrap_tool(
                 isinstance(result, dict) and result.get("source") == "live"
             ):
                 safety.record_call(tool_name)
-            return result
+            return cap_response(result, safety.max_response_bytes)
         except ToolRejected as e:
             return {"error": str(e), "rejected_by": "mcp_safety"}
         except Exception as e:
@@ -275,6 +286,108 @@ def wrap_tool(
             return {"error": str(e), "rejected_by": "tool_exception"}
 
     return _wrapped
+
+
+# ---------------------------------------------------------------------------
+# Response cap — applied to every tool result by wrap_tool
+# ---------------------------------------------------------------------------
+
+_TRUNCATION_NOTE = (
+    "Response exceeded mcp.max_response_bytes and was cut to fit. Narrow the "
+    "request (shorter window, smaller limit, one server, digest or table) to "
+    "see the rest."
+)
+
+
+def _json_size(obj: Any) -> int:
+    return len(json.dumps(obj, default=str, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
+def _shrink(obj: Any, target: int) -> Any:
+    """Return `obj` cut down to roughly `target` bytes of indented JSON.
+
+    Strings are cut with a "[truncated]" suffix, lists keep their leading
+    items plus a note saying how many were left out, and dicts shrink their
+    largest field first, each to its proportional share of the budget, so
+    small fields (ids, counts, timestamps) survive and large ones stay
+    partly visible.
+    """
+    size = _json_size(obj)
+    if size <= target:
+        return obj
+    if isinstance(obj, str):
+        keep = max(0, len(obj) - (size - target) - 40)
+        return obj[:keep] + " …[truncated]"
+    if isinstance(obj, list):
+        dicts = all(isinstance(i, dict) for i in obj)
+        kept: list = []
+        used = 4
+        for item in obj:
+            n = _json_size([item]) - 2
+            if used + n > target - 80:
+                break
+            kept.append(item)
+            used += n
+        if not kept and obj:
+            kept = [_shrink(obj[0], max(0, target - 80))]
+        note = f"[{len(obj) - len(kept)} more items not shown]"
+        kept.append({"_truncated": note} if dicts else note)
+        return kept
+    if isinstance(obj, dict):
+        out = dict(obj)
+        for _ in range(4 * len(out) + 16):
+            size = _json_size(out)
+            if size <= target or not out:
+                break
+            key = max(out, key=lambda k: _json_size(out[k]))
+            vsize = _json_size(out[key])
+            share = max(vsize - (size - target), vsize * target // size)
+            new = _shrink(out[key], max(0, share - 16))
+            if _json_size(new) >= vsize:
+                break  # nothing left to cut in the largest field
+            out[key] = new
+        return out
+    return obj
+
+
+def cap_response(result: Any, max_bytes: int) -> Any:
+    """Cut a tool result to at most about `max_bytes` of JSON.
+
+    A cut result says so explicitly: a dict gets a leading `_truncated`
+    field and a list ends with a `{"_truncated": {...}}` item, each carrying
+    the original size, the cap, and what to do instead. `max_bytes <= 0`
+    disables the cap.
+    """
+    if not max_bytes or max_bytes <= 0:
+        return result
+    try:
+        size = _json_size(result)
+    except Exception:
+        return result
+    if size <= max_bytes:
+        return result
+
+    marker = {
+        "original_bytes": size,
+        "max_bytes": max_bytes,
+        "note": _TRUNCATION_NOTE,
+    }
+    budget = max_bytes - _json_size({"_truncated": marker}) - 128
+    if isinstance(result, dict):
+        out = {"_truncated": marker}
+        out.update(_shrink(result, budget))
+        if _json_size(out) > max_bytes:
+            return {"_truncated": marker}
+        return out
+    if isinstance(result, list):
+        kept = _shrink(result, budget)[:-1]
+        while kept and _json_size(kept) > budget:
+            kept.pop()
+        tail = dict(marker, items_shown=len(kept), items_total=len(result))
+        return kept + [{"_truncated": tail}]
+    if isinstance(result, str):
+        return _shrink(result, budget) + "\n\n[" + _TRUNCATION_NOTE + "]"
+    return {"_truncated": marker}
 
 
 # ---------------------------------------------------------------------------
@@ -298,4 +411,9 @@ def load_safety_from_config() -> MCPSafety:
         allow_trigger=bool(cfg.get("allow_trigger", False)),
         allow_abort=bool(cfg.get("allow_abort", False)),
         allow_explain_query=bool(cfg.get("allow_explain_query", False)),
+        max_response_bytes=int(
+            cfg.get("max_response_bytes", DEFAULT_MAX_RESPONSE_BYTES)
+            if cfg.get("max_response_bytes") is not None
+            else DEFAULT_MAX_RESPONSE_BYTES
+        ),
     )

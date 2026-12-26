@@ -9,6 +9,7 @@ Schema / index / DDL tools. Read-only (SQLite + cached snapshots).
 """
 
 import logging
+import re
 
 from mcp_server.safety import MCPSafety, wrap_tool
 
@@ -74,9 +75,10 @@ def register(mcp, safety: MCPSafety) -> None:
         description=(
             "DDL changes detected by SeeQL's schema-hash diff in the last "
             "N hours (default 24). Returns table, change_type "
-            "(schema|index|both), old/new DDL, and detected_at. Essential "
-            "for correlating 'query got slow' with 'someone changed "
-            "schema'."
+            "(schema|index|both), the index names added and dropped, and "
+            "detected_at. Essential for correlating 'query got slow' with "
+            "'someone changed schema'. Use seeql_get_table_schema for the "
+            "full current CREATE TABLE."
         ),
     )
     def recent_ddl_tool(
@@ -160,6 +162,25 @@ def _list_redundant_indexes_impl(server: str | None, limit: int) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+# `KEY name (` / `UNIQUE KEY name (` / `FULLTEXT KEY name (` lines of a
+# SHOW CREATE TABLE. PRIMARY KEY and FOREIGN KEY have no name before `(`.
+_KEY_LINE_RE = re.compile(r"KEY\s+`?([^`\s(]+)`?\s*\(", re.IGNORECASE)
+
+
+def ddl_index_diff(old_ddl: str | None, new_ddl: str | None) -> dict:
+    """Index names added and dropped between two CREATE TABLE texts.
+
+    List outputs carry these names instead of the full old/new DDL, which is
+    kilobytes per row and made a 500-row DDL list close to 1 MB.
+    """
+    old_keys = set(_KEY_LINE_RE.findall(old_ddl or ""))
+    new_keys = set(_KEY_LINE_RE.findall(new_ddl or ""))
+    return {
+        "indexes_added": sorted(new_keys - old_keys),
+        "indexes_dropped": sorted(old_keys - new_keys),
+    }
+
+
 def _recent_ddl_impl(
     hours: int, server: str | None, limit: int,
 ) -> list[dict]:
@@ -179,7 +200,12 @@ def _recent_ddl_impl(
         rows = conn.execute(
             sql, (sid, lookback, max(1, min(limit, 500))),
         ).fetchall()
-        return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        d.update(ddl_index_diff(d.pop("old_ddl", None), d.pop("new_ddl", None)))
+        out.append(d)
+    return out
 
 
 def _lock_graph_impl() -> dict:
