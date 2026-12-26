@@ -222,6 +222,15 @@ same server within the window. Multi-server deployments track
 cooldowns per `(rule, server_id)`, so one server's alert storm doesn't
 silence another server.
 
+The cooldown starts whenever a rule fires, whether or not a channel
+delivered it, so a persisting condition is recorded once per cooldown
+(one `alert_history` row, one log line) even with Slack disabled. If
+Slack or the webhook fails, the same alert is re-sent to that channel
+after 1, 2, 4, 8 and 16 minutes, without firing the rule again; a
+successful retry marks the stored alert delivered. Retries are kept in
+memory, so after a restart a rule whose last alert was never delivered
+may fire once more.
+
 ## Testing
 
 ```bash
