@@ -181,6 +181,8 @@ slack:
 
 Messages use block-kit formatting with severity-coloured sidebars. New
 incidents get their own Slack message; incident extensions do not.
+Incident messages, like rule alerts, are sent only while `alerting.enabled`
+is `true`.
 
 ### Generic webhook
 
@@ -251,4 +253,5 @@ alerting:
 ```
 
 Collectors, anomaly detection, and incident windowing continue running
-— only the rule-firing / channel-fanout layer is skipped.
+— only the rule-firing / channel-fanout layer is skipped, including the
+Slack message for a new incident (the incident is still recorded).

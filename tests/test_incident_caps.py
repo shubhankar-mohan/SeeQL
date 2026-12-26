@@ -42,6 +42,7 @@ def caps_db(tmp_path):
     config_module._config = {
         "monitoring_db": {"path": str(db_path), "wal_mode": False, "busy_timeout_ms": 5000},
         "alerting": {
+            "enabled": True,  # incident posts follow the master switch
             "incident_gap_minutes": 15,
             "incident_max_duration_minutes": 120,
             "incident_resolve_quiet_minutes": 30,

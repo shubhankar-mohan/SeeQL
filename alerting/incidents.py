@@ -466,16 +466,15 @@ def _notify_slack(new_ids: list[int], server_id: str) -> None:
     """
     Fire a Slack message for each newly-created incident window.
 
-    Uses the existing SlackChannel wiring. Guarded on
-    `alerting.channels.slack.enabled` — silently skipped if disabled or
-    webhook is unresolved.
+    Uses the existing SlackChannel wiring. Sent only when both
+    `alerting.enabled` (the master switch, which also gates the alert rules)
+    and `alerting.channels.slack.enabled` are on, and the webhook URL is
+    resolved; otherwise silently skipped. The incident is recorded either way.
     """
-    cfg = (
-        get_config()
-        .get("alerting", {})
-        .get("channels", {})
-        .get("slack", {})
-    )
+    alerting = get_config().get("alerting") or {}
+    if not alerting.get("enabled", False):
+        return
+    cfg = (alerting.get("channels") or {}).get("slack") or {}
     if not cfg.get("enabled"):
         return
     webhook = cfg.get("webhook_url") or ""

@@ -31,8 +31,9 @@ medium loop  ──►  anomaly_detection  ──►  anomaly_events table
      window's start forms its own window.
    - Windows longer than `incident_max_duration_minutes` (default 120,
      at most 1440) are force-closed to prevent runaway.
-4. New incidents notify Slack and trigger one LLM incident analysis (when
-   `agent.enabled`); extensions do not. Neither do **continuations**: a
+4. New incidents post to Slack (when `alerting.enabled` and
+   `alerting.channels.slack.enabled` are both on) and trigger one LLM
+   incident analysis (when `agent.enabled`); extensions do not. Neither do **continuations**: a
    window that opens within `incident_resolve_quiet_minutes` (default 30,
    or the gap if larger) after another window on the same server that
    shares a metric is the same condition coming back, after a max-duration
