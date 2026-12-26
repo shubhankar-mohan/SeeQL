@@ -27,11 +27,14 @@ def _sign_generic(body: bytes) -> str:
 
 
 @pytest.fixture
-def client(mon_db):
+def client(mon_db, monkeypatch):
     _, db_path = mon_db
     prev = config_module._config
+    import config.server_registry as server_registry
+    monkeypatch.setattr(server_registry, "_registry", None)
     config_module._config = {
         "monitoring_db": {"path": str(db_path), "wal_mode": False, "busy_timeout_ms": 5000},
+        "servers": {"prod-primary": {"role": "primary"}},
         "webhooks": {
             "enabled": True,
             "dedup_window_minutes": 5,

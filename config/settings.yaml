@@ -228,7 +228,10 @@ webhooks:
     generic:
       enabled: false
       secret: "${SEEQL_GENERIC_WEBHOOK_SECRET}"
-      default_server_id: "default"
+      default_server_id: ""           # For alerts that name no server (any
+                                      # provider takes this key); empty = the
+                                      # primary server. An alert naming a
+                                      # server not under `servers:` gets 422.
     gcp:
       enabled: false
       secret: "${SEEQL_GCP_WEBHOOK_SECRET}"

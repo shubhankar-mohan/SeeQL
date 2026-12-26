@@ -26,6 +26,7 @@ from fastapi.testclient import TestClient
 
 import api.webhook_routes as routes
 import config as config_module
+import config.server_registry as server_registry
 import scheduler.runner as runner
 from api.app import create_app
 from storage.connection import get_mon_reader, reset_connections
@@ -41,8 +42,10 @@ def _sign(body: bytes) -> str:
 @pytest.fixture
 def storm(mon_db, monkeypatch):
     _, db_path = mon_db
+    monkeypatch.setattr(server_registry, "_registry", None)
     config_module._config = {
         "monitoring_db": {"path": str(db_path), "wal_mode": False, "busy_timeout_ms": 5000},
+        "servers": {"db-0": {"role": "primary"}, "db-1": {"role": "replica"}},
         "webhooks": {
             "enabled": True,
             "dedup_window_minutes": 5,

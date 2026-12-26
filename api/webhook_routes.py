@@ -5,6 +5,7 @@ POST /webhooks/{provider}
   - Verifies the provider-specific signature over the RAW request body
     (always before JSON parsing).
   - Normalizes the payload to an InboundAlert via the provider's adapter.
+  - Refuses (422) an alert that names no monitored server.
   - Dedups on (provider, external_id) within `webhooks.dedup_window_minutes`.
   - Caps concurrent open investigations per server.
   - Persists `inbound_alerts` + `investigations` rows and schedules the
@@ -19,7 +20,7 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, Mapping
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
 
@@ -131,6 +132,45 @@ def _oidc_configured(provider: str, prov_cfg: dict) -> bool:
     (the same test alerting/inbound/gcp.py applies)."""
     return (provider == "gcp" and bool(prov_cfg.get("oidc_audience"))
             and bool(prov_cfg.get("oidc_allowed_sa")))
+
+
+# ---------------------------------------------------------------------------
+# Which server
+# ---------------------------------------------------------------------------
+
+def _monitored_server(name: str) -> str | None:
+    """The configured, active server an inbound alert names: by server_id,
+    or a Cloud SQL server by its `project_id:cloud_sql_instance_id` database
+    id (the resource label GCP alerts carry). None if it names no such server.
+
+    Only these get an investigation, so the per-server concurrency cap also
+    bounds the total: an invented server_id can't open a fresh slot.
+    """
+    servers = _active_servers()
+    for s in servers:
+        if s.server_id == name:
+            return s.server_id
+    for s in servers:
+        gcp = s.gcp_config or {}
+        if (gcp.get("project_id") and gcp.get("cloud_sql_instance_id")
+                and name == f"{gcp['project_id']}:{gcp['cloud_sql_instance_id']}"):
+            return s.server_id
+    return None
+
+
+def _active_servers() -> list:
+    from config.server_registry import get_server_registry
+    return get_server_registry().get_active_servers()
+
+
+def _default_server_id(prov_cfg: dict) -> str:
+    """Where an alert that names no server goes: the provider's
+    default_server_id, else the primary server."""
+    configured = str(prov_cfg.get("default_server_id") or "").strip()
+    if configured:
+        return configured
+    from config.server_registry import get_server_registry
+    return get_server_registry().get_default_server_id()
 
 
 # ---------------------------------------------------------------------------
@@ -301,7 +341,7 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     # Normalize (each adapter has a slightly different kwarg set).
     normalize_kwargs: dict[str, Any] = {
         "headers": headers,
-        "provider_default_server_id": prov_cfg.get("default_server_id"),
+        "provider_default_server_id": _default_server_id(prov_cfg),
     }
     if provider == "gcp":
         normalize_kwargs["policy_map"] = prov_cfg.get("policy_map") or {}
@@ -311,6 +351,15 @@ async def receive_webhook(provider: str, request: Request) -> dict:
         # Some adapters may not accept every kwarg (e.g., older signatures).
         alert = adapter.normalize(payload, headers=headers)
     alert.signature_verified = True
+
+    server_id = _monitored_server(alert.server_id)
+    if server_id is None:
+        named = str(alert.server_id)[:100]
+        logger.warning(f"webhook {provider}: refused, server_id {named!r} is not a monitored "
+                       f"server (configured: {[s.server_id for s in _active_servers()]})")
+        raise HTTPException(status_code=422,
+                            detail=f"server_id {named!r} is not a monitored server")
+    alert.server_id = server_id
 
     # Dedup
     dedup_minutes = int(cfg.get("dedup_window_minutes", 5) or 5)

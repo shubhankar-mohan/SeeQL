@@ -144,6 +144,18 @@ Response (`202 Accepted`):
 }
 ```
 
+**Which server.** The alert must name a server SeeQL monitors (a
+configured, active entry under `servers:`). The name is read from, in
+order, the alert's `server_id`, `instance`, `host` or `database_id` label,
+then its top-level `server_id`, `instance` or `host` field. A Cloud SQL
+server is also named by its database id, `<project_id>:<cloud_sql_instance_id>`
+(the resource label GCP alerts carry). An alert that names no server goes
+to `webhooks.providers.<provider>.default_server_id`, or to the primary
+server when that is empty. Anything else, including an unknown or inactive
+server, is refused with `422` before it is stored, so an alert can't open
+investigations for servers that don't exist: at most
+`max_concurrent_per_server` per monitored server run at once.
+
 If the same `(provider, external_id)` arrives again within
 `webhooks.dedup_window_minutes`, it attaches to the existing
 investigation instead of creating a new one:
@@ -157,8 +169,8 @@ investigation instead of creating a new one:
 ```
 
 Errors: `401` bad signature, `404` webhooks/provider disabled or unknown
-provider, `429` rate-limited or too many concurrent investigations for
-the server.
+provider, `422` the alert names no monitored server, `429` rate-limited or
+too many concurrent investigations for the server.
 
 ### `GET /api/v1/investigations/recent`
 
