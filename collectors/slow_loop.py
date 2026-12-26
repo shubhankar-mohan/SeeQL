@@ -10,7 +10,7 @@ Captures slowly-changing structural data:
 from __future__ import annotations
 
 import logging
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
 from collectors.base import BaseCollector
@@ -25,6 +25,17 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_TABLES_PER_CYCLE = 2000
+
+# A table's CREATE TABLE is stored when it changes, when it first appears,
+# and otherwise once per _DDL_REFRESH, so a detected change can always diff
+# against the last known DDL (ddl_changes.old_ddl) and retention never
+# prunes the only stored copy. Keep it well below schema_snapshots retention.
+_DDL_REFRESH = timedelta(days=7)
+# A failed SHOW CREATE TABLE is retried after this long, not every cycle.
+_DDL_RETRY_AFTER_FAILURE = timedelta(days=1)
+# First captures and refreshes per cycle (changed and new tables don't
+# count), so a large schema's first capture spreads over a few cycles.
+_MAX_BACKGROUND_DDL_PER_CYCLE = 250
 
 
 def _cap_tables_by_recency(
@@ -100,8 +111,11 @@ class SchemaSnapshotCollector(BaseCollector):
            tables are logged, never silently dropped).
         3. Compute MD5 hash of column + index definitions per selected table.
         4. Compare with previous hashes.
-        5. If changed → capture full SHOW CREATE TABLE and log the change.
-        6. Update cache for next run.
+        5. If changed → capture full SHOW CREATE TABLE and log the change,
+           with the last stored CREATE TABLE as old_ddl.
+        6. Store a CREATE TABLE for tables without a recent one (first
+           sight, or older than _DDL_REFRESH), capped per cycle.
+        7. Update cache for next run.
 
     Multi-server: hashes are keyed by (server_id, schema, table).
     """
@@ -111,6 +125,8 @@ class SchemaSnapshotCollector(BaseCollector):
         # Keyed by server_id → {(schema, table): hash_info}
         self._previous_hashes: dict[str, dict[tuple[str, str], dict]] = {}
         self._initialized: set[str] = set()
+        # server_id → {(schema, table): when its CREATE TABLE was last stored}
+        self._ddl_stored_at: dict[str, dict[tuple[str, str], datetime]] = {}
 
     @property
     def name(self) -> str:
@@ -126,9 +142,12 @@ class SchemaSnapshotCollector(BaseCollector):
         # On first run for this server, load previous hashes from monitoring DB
         if sid not in self._initialized:
             self._load_previous_hashes(sid)
+            self._load_ddl_stored_at(sid, now)
             self._initialized.add(sid)
 
         prev_hashes = self._previous_hashes.get(sid, {})
+        ddl_stored_at = self._ddl_stored_at.setdefault(sid, {})
+        background_ddl = 0
 
         with ctx.get_connection() as conn:
             cursor = conn.cursor(dictionary=True)
@@ -212,6 +231,7 @@ class SchemaSnapshotCollector(BaseCollector):
                     "index_mb": size_info.get("index_mb", 0) or 0,
                 }
 
+                fetched = False
                 # Compare against previous snapshot
                 if key in prev_hashes:
                     prev = prev_hashes[key]
@@ -221,6 +241,7 @@ class SchemaSnapshotCollector(BaseCollector):
                     if schema_changed or index_changed:
                         ddl = self._get_create_table(conn, schema, table)
                         snapshot_row["create_stmt"] = ddl
+                        fetched = True
 
                         change_type = (
                             "both" if (schema_changed and index_changed) else
@@ -237,7 +258,10 @@ class SchemaSnapshotCollector(BaseCollector):
                             "new_schema_hash": s_hash,
                             "old_index_hash": prev.get("index_hash"),
                             "new_index_hash": i_hash,
-                            "old_ddl": prev.get("create_stmt"),
+                            "old_ddl": (
+                                self._last_stored_ddl(sid, schema, table)
+                                or prev.get("create_stmt")
+                            ),
                             "new_ddl": ddl,
                         })
 
@@ -250,7 +274,22 @@ class SchemaSnapshotCollector(BaseCollector):
                 elif prev_hashes:
                     ddl = self._get_create_table(conn, schema, table)
                     snapshot_row["create_stmt"] = ddl
+                    fetched = True
                     logger.info(f"New table detected: `{schema}`.`{table}`")
+
+                # No recent CREATE TABLE stored for this table: store one now,
+                # so its next change has an old_ddl to diff against.
+                last = ddl_stored_at.get(key)
+                if (
+                    not fetched
+                    and (last is None or now - last >= _DDL_REFRESH)
+                    and background_ddl < _MAX_BACKGROUND_DDL_PER_CYCLE
+                ):
+                    background_ddl += 1
+                    ddl = self._get_create_table(conn, schema, table)
+                    snapshot_row["create_stmt"] = ddl
+                    if ddl is None:
+                        ddl_stored_at[key] = now - _DDL_REFRESH + _DDL_RETRY_AFTER_FAILURE
 
                 snapshot_rows.append(snapshot_row)
 
@@ -271,10 +310,20 @@ class SchemaSnapshotCollector(BaseCollector):
             for r in snapshot_rows
         }
 
+        if background_ddl:
+            logger.info(
+                f"slow_loop[{sid}]: stored CREATE TABLE for {background_ddl} table(s) "
+                f"without a recent copy"
+            )
+
         return {
             "snapshots": snapshot_rows,
             "changes": changes,
             "new_hashes": new_hashes,
+            "ddl_stored": {
+                (r["table_schema"], r["table_name"]): now
+                for r in snapshot_rows if r.get("create_stmt")
+            },
             "sid": sid,
         }
 
@@ -287,6 +336,7 @@ class SchemaSnapshotCollector(BaseCollector):
         # stays at its pre-store value, so the next collect() re-detects
         # the same change instead of silently losing it.
         self._previous_hashes[data["sid"]] = data["new_hashes"]
+        self._ddl_stored_at.setdefault(data["sid"], {}).update(data.get("ddl_stored", {}))
         if data["changes"]:
             logger.info(f"Logged {len(data['changes'])} DDL change(s)")
 
@@ -300,6 +350,45 @@ class SchemaSnapshotCollector(BaseCollector):
         except Exception as e:
             logger.warning(f"Failed to get CREATE TABLE for `{schema}`.`{table}`: {e}")
             return None
+
+    def _last_stored_ddl(self, server_id: str, schema: str, table: str) -> str | None:
+        """The most recent CREATE TABLE stored for a table (before this
+        cycle's rows are written), or None."""
+        try:
+            with get_mon_reader() as conn:
+                row = conn.execute("""
+                    SELECT create_stmt FROM schema_snapshots
+                    WHERE server_id = ? AND table_schema = ? AND table_name = ?
+                      AND create_stmt IS NOT NULL
+                    ORDER BY snapshot_time DESC
+                    LIMIT 1
+                """, (server_id, schema, table)).fetchone()
+            return row["create_stmt"] if row else None
+        except Exception as e:
+            logger.warning(f"Could not read the last CREATE TABLE for `{schema}`.`{table}`: {e}")
+            return None
+
+    def _load_ddl_stored_at(self, server_id: str, now: datetime) -> None:
+        """Which tables already have a CREATE TABLE stored within
+        _DDL_REFRESH (read once per process, so a restart doesn't fetch
+        them all again). Older copies don't count: they are refreshed."""
+        stored: dict[tuple[str, str], datetime] = {}
+        try:
+            with get_mon_reader() as conn:
+                rows = conn.execute("""
+                    SELECT table_schema, table_name, MAX(snapshot_time) AS stored_at
+                    FROM schema_snapshots
+                    WHERE server_id = ? AND snapshot_time >= ?
+                      AND create_stmt IS NOT NULL
+                    GROUP BY table_schema, table_name
+                """, (server_id, (now - _DDL_REFRESH).isoformat())).fetchall()
+            for row in rows:
+                stored[(row["table_schema"], row["table_name"])] = (
+                    datetime.fromisoformat(row["stored_at"])
+                )
+        except Exception as e:
+            logger.warning(f"Could not read stored CREATE TABLE times for '{server_id}': {e}")
+        self._ddl_stored_at[server_id] = stored
 
     def _load_previous_hashes(self, server_id: str) -> None:
         """Load the most recent hash snapshot from the monitoring SQLite DB."""

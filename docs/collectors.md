@@ -46,7 +46,7 @@ Schema + index analysis — rare events, heavy queries.
 
 | Collector | Reads | Writes to | Purpose |
 |-----------|-------|-----------|---------|
-| `schema_snapshot` | `information_schema.COLUMNS` + `STATISTICS` + `SHOW CREATE TABLE` | `schema_snapshots`, `ddl_changes` | Schema + index fingerprints; diff against last snapshot to detect DDL changes |
+| `schema_snapshot` | `information_schema.COLUMNS` + `STATISTICS` + `SHOW CREATE TABLE` | `schema_snapshots`, `ddl_changes` | Schema + index fingerprints; diff against last snapshot to detect DDL changes. `SHOW CREATE TABLE` runs for changed and new tables, and once a week per table otherwise (at most 250 a cycle), so each `ddl_changes` row carries the previous CREATE TABLE as `old_ddl` |
 | `unused_indexes` | `performance_schema.table_io_waits_summary_by_index_usage` | `unused_indexes` | Indexes with zero reads |
 | `redundant_indexes` | `information_schema.STATISTICS` | `redundant_indexes` | Prefix-duplicate indexes |
 | `global_variables` | `SHOW GLOBAL VARIABLES` | `global_variable_snapshots` | Config drift detection |

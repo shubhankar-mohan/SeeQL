@@ -233,10 +233,11 @@ class TestFullCycleIntegration:
 
         # schema_snapshot makes 4 fetchall calls on one cursor (P1b-7 table
         # discovery, then fingerprints, indexes, table sizes). With no
-        # previous hashes, no SHOW CREATE TABLE.
+        # CREATE TABLE stored yet, each table's is fetched once (fetchone).
         schema_conn = self._multi_fetchall_conn([
             MOCK_TABLE_DISCOVERY, MOCK_SCHEMA_FINGERPRINT, MOCK_INDEX_FINGERPRINT, MOCK_TABLE_SIZES,
         ])
+        schema_conn.cursor.return_value.fetchone.return_value = ("t", "CREATE TABLE `t` (id INT)")
 
         # Collector order: schema_snapshot, unused_indexes, redundant_indexes,
         # global_variables.
@@ -250,6 +251,12 @@ class TestFullCycleIntegration:
         results = run_slow_loop(ctx)
         assert results.get("schema_snapshot", False), f"Schema snapshot failed: {results}"
         assert self._count_rows("schema_snapshots") > 0
+        conn = sqlite3.connect(str(self.db_path))
+        stored = conn.execute(
+            "SELECT COUNT(*) FROM schema_snapshots WHERE create_stmt IS NOT NULL"
+        ).fetchone()[0]
+        conn.close()
+        assert stored == self._count_rows("schema_snapshots")
 
 
 class TestSchedulerCreation:
