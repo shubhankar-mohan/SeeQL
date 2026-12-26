@@ -18,6 +18,7 @@ regardless, since those are meant for same-host/reverse-proxy consumption.
 
 import hmac
 import logging
+import re
 
 from fastapi.responses import JSONResponse
 
@@ -26,20 +27,28 @@ logger = logging.getLogger(__name__)
 OPEN_PATHS = {"/health", "/metrics"}
 
 
-def resolve_auth_token(api_config: dict | None) -> str | None:
-    """Read `auth_token` from an `api:` config dict, treating an
-    unsubstituted ${VAR} placeholder (or an empty string) as unset.
+_PLACEHOLDER = re.compile(r"\$\{[^}]*\}")
+
+
+def configured_secret(value) -> str | None:
+    """A secret or token from config, or None when it is not really set.
+
+    The config loader keeps an unsubstituted ${VAR} placeholder as literal
+    text, and that text is public (it ships in settings.yaml), so any value
+    still holding a placeholder counts as unset, as does an empty string.
 
     Guards against a non-string value: an unquoted all-numeric YAML token
     (`auth_token: 483920104857`) parses as an int, which would later blow up
     `hmac.compare_digest(str, int)` with a TypeError (500 on every request).
     Anything that isn't a str is treated as unset."""
-    token = (api_config or {}).get("auth_token")
-    if not isinstance(token, str):
+    if not isinstance(value, str) or _PLACEHOLDER.search(value):
         return None
-    if token.startswith("${"):
-        return None
-    return token or None
+    return value or None
+
+
+def resolve_auth_token(api_config: dict | None) -> str | None:
+    """Read `auth_token` from an `api:` config dict; see configured_secret."""
+    return configured_secret((api_config or {}).get("auth_token"))
 
 
 class BearerTokenMiddleware:

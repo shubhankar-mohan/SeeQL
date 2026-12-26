@@ -221,7 +221,8 @@ webhooks:
                                       # client IP from X-Forwarded-For (otherwise
                                       # every request shares the proxy's IP bucket)
   callback_enabled: false             # POST findings back to alert.callback_url
-  providers:
+  providers:                          # A provider whose secret env var is unset
+                                      # refuses every request (503)
     generic:
       enabled: false
       secret: "${SEEQL_GENERIC_WEBHOOK_SECRET}"

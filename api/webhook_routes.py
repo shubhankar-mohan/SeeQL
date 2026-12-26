@@ -24,6 +24,7 @@ from typing import Any, Mapping
 from fastapi import APIRouter, HTTPException, Request, status
 
 from alerting.inbound import get_adapter
+from api.auth import configured_secret
 from storage import writer
 from storage.connection import get_mon_reader
 
@@ -122,6 +123,14 @@ def _inv_cfg() -> dict:
 
 def _provider_cfg(provider: str) -> dict:
     return dict((_webhook_cfg().get("providers") or {}).get(provider) or {})
+
+
+def _oidc_configured(provider: str, prov_cfg: dict) -> bool:
+    """GCP can authenticate with Google-signed OIDC instead of the HMAC
+    secret, once both an audience and an allowed service account are set
+    (the same test alerting/inbound/gcp.py applies)."""
+    return (provider == "gcp" and bool(prov_cfg.get("oidc_audience"))
+            and bool(prov_cfg.get("oidc_allowed_sa")))
 
 
 # ---------------------------------------------------------------------------
@@ -255,13 +264,21 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     if not _check_ip_rate_limit(client_ip, ip_rate):
         raise HTTPException(status_code=429, detail="rate limit exceeded")
 
+    # An unset secret is refused, never used: the loader keeps an unresolved
+    # ${VAR} placeholder as text, and that text is public in settings.yaml.
+    secret = configured_secret(prov_cfg.get("secret"))
+    if secret is None and not _oidc_configured(provider, prov_cfg):
+        logger.error(f"webhook {provider}: refused, no secret configured; set "
+                     f"webhooks.providers.{provider}.secret (its ${{...}} variable is unset)")
+        raise HTTPException(status_code=503,
+                            detail=f"provider '{provider}' has no secret configured")
+
     # RAW body first — signature verification MUST happen before JSON parse.
     body: bytes = await request.body()
     headers: dict[str, str] = dict(request.headers)
 
-    secret = str(prov_cfg.get("secret") or "")
     try:
-        verified = adapter.verify_signature(body, headers, secret)
+        verified = adapter.verify_signature(body, headers, secret or "")
     except Exception as e:
         logger.warning(f"signature verify raised for {provider}: {e}")
         verified = False

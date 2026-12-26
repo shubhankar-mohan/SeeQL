@@ -122,6 +122,9 @@ budgeted LLM tool calls, then continuous sampling with a load guard.
 `webhooks.enabled: true` and `webhooks.providers.<provider>.enabled:
 true`, or the endpoint 404s. The raw request body is signature-verified
 (HMAC secret, or OIDC for the `gcp` provider) **before** JSON parsing.
+A provider whose `secret` is empty or still an unset `${VAR}` placeholder
+refuses every request with `503` (and logs why), unless it is `gcp` with
+OIDC configured.
 
 Response (`202 Accepted`):
 
