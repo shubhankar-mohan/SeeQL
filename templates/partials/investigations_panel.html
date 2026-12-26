@@ -14,7 +14,7 @@
     </h3>
 
     <div id="investigations-widget"
-         hx-get="/dashboard/partials/investigations"
+         hx-get="/dashboard/partials/investigations?server={{ current_server_id|urlencode }}"
          hx-trigger="load, every 15s"
          hx-swap="innerHTML"
          aria-live="polite"

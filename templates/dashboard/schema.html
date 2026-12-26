@@ -174,10 +174,10 @@
                     <span class="text-pencil/50">Page {{ pg_unused }} of {{ unused_pages }}</span>
                     <div class="flex gap-1">
                         {% if pg_unused > 1 %}
-                        <a href="/dashboard/schema?pg_unused={{ pg_unused - 1 }}&pg_redundant={{ pg_redundant }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&laquo;</a>
+                        <a href="/dashboard/schema?pg_unused={{ pg_unused - 1 }}&pg_redundant={{ pg_redundant }}&server={{ current_server_id|urlencode }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&laquo;</a>
                         {% endif %}
                         {% if pg_unused < unused_pages %}
-                        <a href="/dashboard/schema?pg_unused={{ pg_unused + 1 }}&pg_redundant={{ pg_redundant }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&raquo;</a>
+                        <a href="/dashboard/schema?pg_unused={{ pg_unused + 1 }}&pg_redundant={{ pg_redundant }}&server={{ current_server_id|urlencode }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&raquo;</a>
                         {% endif %}
                     </div>
                 </div>
@@ -223,10 +223,10 @@
                     <span class="text-pencil/50">Page {{ pg_redundant }} of {{ red_pages }}</span>
                     <div class="flex gap-1">
                         {% if pg_redundant > 1 %}
-                        <a href="/dashboard/schema?pg_unused={{ pg_unused }}&pg_redundant={{ pg_redundant - 1 }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&laquo;</a>
+                        <a href="/dashboard/schema?pg_unused={{ pg_unused }}&pg_redundant={{ pg_redundant - 1 }}&server={{ current_server_id|urlencode }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&laquo;</a>
                         {% endif %}
                         {% if pg_redundant < red_pages %}
-                        <a href="/dashboard/schema?pg_unused={{ pg_unused }}&pg_redundant={{ pg_redundant + 1 }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&raquo;</a>
+                        <a href="/dashboard/schema?pg_unused={{ pg_unused }}&pg_redundant={{ pg_redundant + 1 }}&server={{ current_server_id|urlencode }}" class="px-2 py-0.5 border border-pencil bg-white wobbly-sm hover:bg-postit">&raquo;</a>
                         {% endif %}
                     </div>
                 </div>

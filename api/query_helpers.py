@@ -123,10 +123,15 @@ def query_single(sql: str, params: tuple = ()) -> dict | None:
     return dict(row) if row else None
 
 
-def has_query_data() -> bool:
-    """True once any query snapshot exists. EXISTS stops at the first row;
-    COUNT(*) would read the whole index (9 s on a multi-million-row table)."""
-    row = query_single("SELECT EXISTS(SELECT 1 FROM query_digest_snapshots) AS has_data")
+def has_query_data(server_id: str | None = None) -> bool:
+    """True once any query snapshot exists (for `server_id`, when given).
+    EXISTS stops at the first row; COUNT(*) would read the whole index (9 s
+    on a multi-million-row table)."""
+    if server_id is None:
+        row = query_single("SELECT EXISTS(SELECT 1 FROM query_digest_snapshots) AS has_data")
+    else:
+        row = query_single("SELECT EXISTS(SELECT 1 FROM query_digest_snapshots "
+                           "WHERE server_id = ?) AS has_data", (server_id,))
     return bool(row and row["has_data"])
 
 

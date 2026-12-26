@@ -13,7 +13,7 @@
     </h3>
 
     <div id="incidents-widget"
-         hx-get="/dashboard/partials/incidents"
+         hx-get="/dashboard/partials/incidents?server={{ current_server_id|urlencode }}"
          hx-trigger="load, every 30s"
          hx-swap="innerHTML"
          aria-live="polite"

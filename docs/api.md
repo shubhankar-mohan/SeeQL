@@ -314,6 +314,9 @@ for a per-page tour.
 HTMX partials live under `/dashboard/partials/*` and are not intended
 for direct API consumption.
 
+Every page and partial takes `?server=<id>` (default: the default server)
+and shows only that server's data.
+
 ## Prometheus metrics
 
 `GET /metrics` exposes ~20 gauges + counters. Every `mysql_*` gauge below

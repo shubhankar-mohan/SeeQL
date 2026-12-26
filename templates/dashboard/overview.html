@@ -13,7 +13,7 @@
     </div>
 
     <!-- Health Bar (HTMX auto-refresh) — ARIA live for screen readers -->
-    <div hx-get="/dashboard/partials/health-bar"
+    <div hx-get="/dashboard/partials/health-bar?server={{ current_server_id|urlencode }}"
          hx-trigger="every 30s"
          hx-swap="innerHTML"
          aria-live="polite"
@@ -118,7 +118,7 @@
     <!-- Active Alerts (HTMX auto-refresh) — ARIA live -->
     <div class="bg-white border-[3px] border-pencil p-5 md:p-6 shadow-hard wobbly-md tack"
          style="transform: rotate(0.5deg);"
-         hx-get="/dashboard/partials/active-alerts"
+         hx-get="/dashboard/partials/active-alerts?server={{ current_server_id|urlencode }}"
          hx-trigger="every 30s"
          hx-swap="innerHTML"
          aria-live="polite"
@@ -139,7 +139,7 @@
 <script>
 document.addEventListener('DOMContentLoaded', function() {
     // QPS chart
-    SeeQL.fetchAndChart('/api/v1/metrics/qps?range=1h', 'qps-chart', {
+    SeeQL.fetchAndChart(SeeQL.withServer('/api/v1/metrics/qps?range=1h'), 'qps-chart', {
         label: 'QPS',
         valueKey: 'value',
         timeKey: 'snapshot_time',
@@ -149,7 +149,7 @@ document.addEventListener('DOMContentLoaded', function() {
     // Threads chart — running is the LOAD-BEARING metric during lock cascades
     // (Phase 2.11.3). Render it bold red; connected goes thin dashed blue
     // so the eye is drawn to running first.
-    fetch('/api/v1/metrics/threads?range=1h')
+    fetch(SeeQL.withServer('/api/v1/metrics/threads?range=1h'))
         .then(r => r.json())
         .then(data => {
             SeeQL.createChart('threads-chart', {

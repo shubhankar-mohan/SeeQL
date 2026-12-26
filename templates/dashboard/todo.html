@@ -185,7 +185,7 @@
                                 (function() {
                                     {#- Stored values reach a script only through tojson. -#}
                                     var digest = {{ q.digest|tojson }};
-                                    fetch('/api/v1/queries/' + encodeURIComponent(digest) + '/frequency?range=24h')
+                                    fetch(SeeQL.withServer('/api/v1/queries/' + encodeURIComponent(digest) + '/frequency?range=24h'))
                                         .then(r => r.json())
                                         .then(data => {
                                             if (!data.length) return;

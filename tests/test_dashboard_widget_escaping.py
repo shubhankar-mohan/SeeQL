@@ -91,8 +91,8 @@ def test_empty_widgets_say_so(mon_db):
 
 def test_overview_widgets_load_html_partials(client):
     html = client.get("/dashboard").text
-    assert 'hx-get="/dashboard/partials/incidents"' in html
-    assert 'hx-get="/dashboard/partials/investigations"' in html
+    assert 'hx-get="/dashboard/partials/incidents?server=' in html
+    assert 'hx-get="/dashboard/partials/investigations?server=' in html
 
 
 def test_no_template_swaps_a_json_api_response_into_the_page():

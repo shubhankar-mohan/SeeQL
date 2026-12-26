@@ -111,7 +111,7 @@ EXPLAIN {{ (query_info.query_sample_text or query_info.digest_text or '')[:500] 
         </div>
         <script>
             {#- Stored values reach a script only through tojson. -#}
-            fetch('/api/v1/queries/' + encodeURIComponent({{ query_info.digest|tojson }}) + '/trend?range=24h')
+            fetch(SeeQL.withServer('/api/v1/queries/' + encodeURIComponent({{ query_info.digest|tojson }}) + '/trend?range=24h'))
                 .then(r => r.json())
                 .then(data => {
                     SeeQL.createChart({{ ('trend-' ~ query_info.digest[:8])|tojson }}, {

@@ -239,12 +239,12 @@
 
                 <!-- Desktop Nav -->
                 <div class="hidden md:flex items-center gap-6 font-body text-lg">
-                    <a href="/dashboard?server={{ current_server_id }}" class="nav-link {% if page == 'overview' %}active{% endif %}">Overview</a>
-                    <a href="/dashboard/queries?server={{ current_server_id }}" class="nav-link {% if page == 'queries' %}active{% endif %}">Queries</a>
-                    <a href="/dashboard/locks?server={{ current_server_id }}" class="nav-link {% if page == 'locks' %}active{% endif %}">Locks</a>
-                    <a href="/dashboard/schema?server={{ current_server_id }}" class="nav-link {% if page == 'schema' %}active{% endif %}">Schema</a>
-                    <a href="/dashboard/server?server={{ current_server_id }}" class="nav-link {% if page == 'server' %}active{% endif %}">Server</a>
-                    <a href="/dashboard/todo?server={{ current_server_id }}" class="nav-link {% if page == 'todo' %}active{% endif %}">
+                    <a href="/dashboard?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'overview' %}active{% endif %}">Overview</a>
+                    <a href="/dashboard/queries?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'queries' %}active{% endif %}">Queries</a>
+                    <a href="/dashboard/locks?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'locks' %}active{% endif %}">Locks</a>
+                    <a href="/dashboard/schema?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'schema' %}active{% endif %}">Schema</a>
+                    <a href="/dashboard/server?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'server' %}active{% endif %}">Server</a>
+                    <a href="/dashboard/todo?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'todo' %}active{% endif %}">
                         Action Center
                     </a>
                 </div>
@@ -270,7 +270,7 @@
                             {{ env }}
                         </div>
                         {% for s in env_servers %}
-                        <a href="?server={{ s.server_id }}"
+                        <a href="?server={{ s.server_id|urlencode }}"
                            class="block px-3 py-2 font-body text-sm hover:bg-postit/50 flex items-center gap-2
                                   {% if s.server_id == current_server_id %}bg-postit/30 font-bold{% endif %}">
                             <span class="w-2 h-2 rounded-full
@@ -301,7 +301,7 @@
                 <div class="mb-3 pb-3 border-b border-dashed border-erased">
                     <div class="text-xs font-heading text-pencil/50 uppercase mb-2">Server</div>
                     {% for s in servers_list %}
-                    <a href="?server={{ s.server_id }}"
+                    <a href="?server={{ s.server_id|urlencode }}"
                        class="block px-2 py-1 font-body text-sm {% if s.server_id == current_server_id %}font-bold bg-postit/30{% endif %}">
                         <span class="w-2 h-2 rounded-full inline-block
                             {% if s.role == 'primary' %}bg-green-500{% else %}bg-blue-400{% endif %}"></span>
@@ -311,12 +311,12 @@
                 </div>
                 {% endif %}
                 <div class="flex flex-col gap-3 font-body text-xl">
-                    <a href="/dashboard?server={{ current_server_id }}" class="nav-link {% if page == 'overview' %}active{% endif %}">Overview</a>
-                    <a href="/dashboard/queries?server={{ current_server_id }}" class="nav-link {% if page == 'queries' %}active{% endif %}">Queries</a>
-                    <a href="/dashboard/locks?server={{ current_server_id }}" class="nav-link {% if page == 'locks' %}active{% endif %}">Locks</a>
-                    <a href="/dashboard/schema?server={{ current_server_id }}" class="nav-link {% if page == 'schema' %}active{% endif %}">Schema</a>
-                    <a href="/dashboard/server?server={{ current_server_id }}" class="nav-link {% if page == 'server' %}active{% endif %}">Server</a>
-                    <a href="/dashboard/todo?server={{ current_server_id }}" class="nav-link {% if page == 'todo' %}active{% endif %}">Action Center</a>
+                    <a href="/dashboard?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'overview' %}active{% endif %}">Overview</a>
+                    <a href="/dashboard/queries?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'queries' %}active{% endif %}">Queries</a>
+                    <a href="/dashboard/locks?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'locks' %}active{% endif %}">Locks</a>
+                    <a href="/dashboard/schema?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'schema' %}active{% endif %}">Schema</a>
+                    <a href="/dashboard/server?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'server' %}active{% endif %}">Server</a>
+                    <a href="/dashboard/todo?server={{ current_server_id|urlencode }}" class="nav-link {% if page == 'todo' %}active{% endif %}">Action Center</a>
                 </div>
             </div>
         </div>
@@ -333,6 +333,7 @@
     </footer>
 
     <!-- Dashboard JS -->
+    <script>window.SeeQL = window.SeeQL || {}; SeeQL.server = {{ current_server_id|default('')|tojson }};</script>
     <script src="/static/js/charts.js"></script>
     <script src="/static/js/dashboard.js"></script>
 
