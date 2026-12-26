@@ -288,7 +288,8 @@ investigator:
 api:
   bind: "0.0.0.0"                   # set 127.0.0.1 if fronted by a local reverse proxy
   auth_token: ${SEEQL_API_TOKEN}    # unset = no auth (private networks only)
-  protect_reads: false              # also require the token on /api/v1 GETs
+  protect_reads: false              # also require the token on every read (sign in at /login)
+  # trusted_origins: []             # extra browser origins allowed to POST (default: this host)
 
 # --- Dashboard ---
 dashboard:

@@ -183,9 +183,9 @@ class TestProtectReadsDefaultFalse:
 
 
 class TestProtectReadsTrue:
-    """protect_reads: true -> /api/v1/* GETs also require the token. Other
-    GET surfaces (dashboard, /data/*) are unaffected — the middleware's
-    _needs_auth only ever gates paths under /api/v1."""
+    """protect_reads: true -> every GET but the probes, /static and /login
+    also requires the token (or the /login cookie): /api/v1/*, the
+    dashboard and /data/* (tests/test_api_same_origin_and_login.py)."""
 
     @pytest.fixture
     def client(self, make_client):
@@ -202,8 +202,9 @@ class TestProtectReadsTrue:
         )
         assert resp.status_code == 200
 
-    def test_dashboard_get_still_open(self, client):
-        resp = client.get("/dashboard")
+    def test_dashboard_get_needs_the_token_too(self, client):
+        assert client.get("/dashboard").status_code == 401
+        resp = client.get("/dashboard", headers={"Authorization": f"Bearer {TOKEN}"})
         assert resp.status_code == 200
 
 

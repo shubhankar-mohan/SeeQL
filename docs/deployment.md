@@ -83,7 +83,7 @@ MySQL), `POST /api/v1/agent/analyze` (spends LLM budget), and
    api:
      bind: "0.0.0.0"
      auth_token: ${SEEQL_API_TOKEN}   # set to a long random string
-     protect_reads: false             # true also gates GET /api/v1/*
+     protect_reads: false             # true also gates every page and read
    ```
 
    ```bash
@@ -96,7 +96,9 @@ MySQL), `POST /api/v1/agent/analyze` (spends LLM budget), and
    ```
 
    Callers then need `Authorization: Bearer <token>` on every `POST` (plus
-   `GET /api/v1/*` if `protect_reads: true`). `GET /health` and
+   every read — dashboard, `/data/*`, `/api/v1/*` — if `protect_reads:
+   true`). Browsers sign in once at `/login`, which sets an HttpOnly,
+   SameSite=Strict cookie. `GET /health` and
    `GET /metrics` always stay open, so liveness probes and Prometheus
    scrapers keep working unauthenticated. `POST /webhooks/*` is exempt
    from the bearer gate: it authenticates via per-provider HMAC signatures
@@ -114,6 +116,12 @@ MySQL), `POST /api/v1/agent/analyze` (spends LLM budget), and
    fine — but a non-loopback `bind` with no token logs a startup warning as
    a reminder that anyone on that network can call `POST /collect/*` or
    spend your LLM budget.
+
+With or without a token, a state-changing request a browser sends from
+another site's page (its `Origin`/`Referer` names another host) is refused,
+so a malicious page cannot drive a dashboard user's browser. Behind a proxy
+that rewrites `Host`, have it pass `X-Forwarded-Host`, or list the public
+origin in `api.trusted_origins: ["https://seeql.example.org"]`.
 
 There is no rate limiting on the API, and the collection endpoints do real
 work against your production database — treat the port accordingly.

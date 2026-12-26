@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>SeeQL — Sign in</title>
+    {% if recheck %}<meta http-equiv="refresh" content="0;url={{ recheck }}">{% endif %}
+    <style>
+        body { font-family: system-ui, sans-serif; background: #fdfbf7; color: #2d2d2d;
+               display: flex; justify-content: center; padding-top: 15vh; margin: 0; }
+        form { border: 2px solid #2d2d2d; padding: 1.5rem 2rem; background: #fff; width: 20rem; }
+        h1 { font-size: 1.4rem; margin: 0 0 1rem; }
+        label { display: block; margin-bottom: .4rem; }
+        input[type=password] { width: 100%; box-sizing: border-box; padding: .5rem;
+                               border: 2px solid #2d2d2d; font-size: 1rem; }
+        button { margin-top: 1rem; padding: .5rem 1.2rem; border: 2px solid #2d2d2d;
+                 background: #2d5da1; color: #fff; font-size: 1rem; cursor: pointer; }
+        .error { color: #c62828; margin: 0 0 .8rem; }
+    </style>
+</head>
+<body>
+    <form method="post" action="/login">
+        <h1>SeeQL</h1>
+        {% if error %}<p class="error">{{ error }}</p>{% endif %}
+        <label for="token">API token</label>
+        <input type="password" id="token" name="token" autocomplete="current-password" required autofocus>
+        <input type="hidden" name="next" value="{{ next }}">
+        <button type="submit">Sign in</button>
+    </form>
+</body>
+</html>

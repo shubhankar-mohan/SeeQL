@@ -4,6 +4,26 @@ SeeQL serves a FastAPI app at `http://<host>:8080/` — dashboard at `/`,
 Prometheus metrics at `/metrics`, programmatic endpoints under
 `/api/v1/*`. All responses are JSON unless stated otherwise.
 
+## Authentication
+
+With no `api.auth_token` (the default) the API is open; keep it on a
+private network or loopback. Either way, a `POST`/`PUT`/`PATCH`/`DELETE`
+from a browser page on another site is refused (`403`): when the request
+carries `Origin` (else `Referer`), its host must be this server's (the
+`Host` header, a proxy's `X-Forwarded-Host`, or one of
+`api.trusted_origins`). Clients that send neither header — curl, scripts,
+scrapers — are unaffected.
+
+With a token set, every state-changing request needs
+`Authorization: Bearer <token>`; with `api.protect_reads: true` every read
+does too — dashboard pages, partials, `/data/*`, `/api/v1/*`, `/docs`.
+`/health`, `/metrics`, `/static/*` and `/webhooks/*` (HMAC-signed) stay
+open. A browser signs in once at `/login` (a form, or
+`/login?token=<token>&next=/dashboard`), which sets an HttpOnly,
+SameSite=Strict session cookie accepted like the header for 7 days;
+changing the token signs every browser out. Unauthenticated page loads are
+redirected to `/login`; other requests get `401`.
+
 ## Health & ops
 
 | Method | Path | Description |
