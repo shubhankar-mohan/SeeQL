@@ -64,7 +64,9 @@ def _get_reader() -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
-    conn.execute("PRAGMA cache_size = -16000")  # 16MB read cache
+    # 4 MB per thread: the server can run up to 40 request threads, and the
+    # OS page cache already holds the file, so a bigger cache only adds memory.
+    conn.execute("PRAGMA cache_size = -4000")
     _local.conn, _local.key = conn, key
     return conn
 

@@ -58,7 +58,7 @@ def test_reader_keeps_its_pragmas(reader_db):
     from api.query_helpers import _get_reader
     conn = _get_reader()
     assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
-    assert conn.execute("PRAGMA cache_size").fetchone()[0] == -16000
+    assert conn.execute("PRAGMA cache_size").fetchone()[0] == -4000
 
 
 def test_reader_follows_a_new_db_path(reader_db, tmp_path, monkeypatch):
