@@ -184,7 +184,7 @@ alerting:
     ddl_change:
       enabled: true
       severity: info
-      cooldown_minutes: 0
+      cooldown_minutes: 0             # each change still alerts once: the rule skips changes it already alerted
       channels: [slack, log]
     high_cpu:
       enabled: true

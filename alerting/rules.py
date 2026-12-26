@@ -151,25 +151,58 @@ def evaluate_query_regression(rule_config: dict, server_id: str = "default") -> 
     )
 
 
+def _last_alerted_ddl(conn, rule_name: str) -> str:
+    """detected_at of the newest DDL change already alerted for `rule_name`,
+    read back from alert_history (survives a restart). An alert written by
+    an older build has no watermark in its context; its fired_at stands in.
+    Empty string when the rule never fired."""
+    row = conn.execute("""
+        SELECT fired_at, context_json
+        FROM alert_history
+        WHERE rule_name = ?
+        ORDER BY fired_at DESC, id DESC LIMIT 1
+    """, (rule_name,)).fetchone()
+    if not row:
+        return ""
+    try:
+        mark = json.loads(row["context_json"] or "{}").get("last_detected_at")
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        mark = None
+    return mark or row["fired_at"] or ""
+
+
 def evaluate_ddl_change(rule_config: dict, server_id: str = "default") -> Alert | None:
-    """Fire on any DDL change on this server."""
+    """Fire once per new DDL change on this server.
+
+    The rule runs every evaluation and the schema collector writes changes
+    every 30 minutes, so it looks back 35 minutes; with the shipped
+    cooldown_minutes: 0 that re-alerted the same rows on every evaluation
+    (~77 alerts for one ALTER). Like evaluate_deadlock, only rows newer than
+    the newest one already alerted (`last_detected_at` in the alert context)
+    count.
+    """
+    rule_name = _ns("ddl_change", server_id)
     with get_mon_reader() as conn:
+        since = _last_alerted_ddl(conn, rule_name)
         rows = conn.execute("""
             SELECT table_schema, table_name, change_type, detected_at
             FROM ddl_changes
             WHERE detected_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-35 minutes')
               AND server_id = ?
-        """, (server_id,)).fetchall()
+              AND detected_at > ?
+            ORDER BY detected_at
+        """, (server_id, since)).fetchall()
 
     if not rows:
         return None
 
     changes = [f"{r['table_schema']}.{r['table_name']} ({r['change_type']})" for r in rows]
     return Alert(
-        rule_name=_ns("ddl_change", server_id),
+        rule_name=rule_name,
         severity=Severity(rule_config.get("severity", "info")),
         message=f"[{server_id}] DDL changes detected: {', '.join(changes)}",
-        context={"server_id": server_id, "changes": changes, "count": len(rows)},
+        context={"server_id": server_id, "changes": changes, "count": len(rows),
+                 "last_detected_at": rows[-1]["detected_at"]},
     )
 
 

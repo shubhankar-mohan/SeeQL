@@ -62,13 +62,15 @@ query_regression:
 
 **Triggers when:** schema snapshot detects a change in any table —
 column added/removed, index added/removed, type changed. Stored in
-`ddl_changes` with before/after DDL.
+`ddl_changes` with before/after DDL. Each change is alerted once: the
+rule only reports changes newer than the newest one it already alerted
+(kept in `alert_history`, so a restart does not repeat them).
 
 ```yaml
 ddl_change:
   enabled: true
   severity: info
-  cooldown_minutes: 0                 # Every DDL is notable
+  cooldown_minutes: 0                 # Every DDL is notable; each alerts once
   channels: [slack, log]
 ```
 

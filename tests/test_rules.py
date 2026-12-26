@@ -357,3 +357,75 @@ class TestDeadlockDedup:
         assert alert2.context["deadlock_at"] == "2026-07-17 01:50:00"
 
         reset_connections()
+
+
+class TestDdlChangeAlertsOnce:
+    """One DDL change used to send ~77 alerts: the rule re-reads every
+    ddl_changes row from the last 35 minutes on every evaluation (each fast
+    and medium loop) and ships with cooldown_minutes: 0. Like the deadlock
+    rule, it must only alert rows newer than the newest one it already
+    alerted, read back from alert_history so a restart doesn't re-alert."""
+
+    def _setup(self, tmp_path, test_config):
+        db_path = tmp_path / "ddl_rules.db"
+        test_config["monitoring_db"]["path"] = str(db_path)
+        config_module._config = test_config
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(SCHEMA_SQL_PATH.read_text())
+        conn.commit()
+        conn.close()
+        from storage.connection import reset_connections
+        reset_connections()
+        return db_path
+
+    def _ddl(self, db_path, minutes_ago, table):
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO ddl_changes (detected_at, server_id, table_schema, table_name, change_type) "
+            "VALUES (?, 'default', 'shop', ?, 'ALTER')",
+            (_iso(datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)), table))
+        conn.commit()
+        conn.close()
+
+    def _fire_and_store(self):
+        from alerting.engine import _store_alert
+        from alerting.rules import evaluate_ddl_change
+        alert = evaluate_ddl_change({}, "default")
+        if alert is not None:
+            alert.channels = ["log"]
+            _store_alert(alert)
+        return alert
+
+    def test_one_ddl_change_alerts_once(self, tmp_path, test_config):
+        db_path = self._setup(tmp_path, test_config)
+        self._ddl(db_path, 2, "orders")
+        first = self._fire_and_store()
+        assert first is not None and first.context["count"] == 1
+        # 70 more evaluations over the next 35 minutes see the same row.
+        for _ in range(70):
+            assert self._fire_and_store() is None
+
+    def test_a_later_change_alerts_only_itself(self, tmp_path, test_config):
+        db_path = self._setup(tmp_path, test_config)
+        self._ddl(db_path, 10, "orders")
+        assert self._fire_and_store() is not None
+        self._ddl(db_path, 1, "customers")
+        alert = self._fire_and_store()
+        assert alert is not None
+        assert alert.context["count"] == 1
+        assert "customers" in alert.message and "orders" not in alert.message
+
+    def test_history_without_watermark_falls_back_to_fired_at(self, tmp_path, test_config):
+        """Rows alerted by an older build carry no watermark in their context;
+        the alert's own fired_at stands in for it."""
+        db_path = self._setup(tmp_path, test_config)
+        self._ddl(db_path, 10, "orders")
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(
+            "INSERT INTO alert_history (fired_at, server_id, rule_name, severity, message, context_json) "
+            "VALUES (?, 'default', 'ddl_change:default', 'info', 'm', ?)",
+            (_iso(datetime.now(timezone.utc) - timedelta(minutes=5)),
+             json.dumps({"server_id": "default", "changes": ["shop.orders (ALTER)"], "count": 1})))
+        conn.commit()
+        conn.close()
+        assert self._fire_and_store() is None
