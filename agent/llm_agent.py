@@ -1152,6 +1152,7 @@ def run_llm_analysis(
     tool_budget=None,
     max_tool_rounds_override: int | None = None,
     incident_id: int | None = None,
+    system_prompt: str | None = None,
 ) -> dict:
     """
     Public wrapper that dispatches any custom prompt to the configured LLM
@@ -1167,6 +1168,12 @@ def run_llm_analysis(
 
     The webhook investigator passes `tool_budget` (an `alerting.budget.Budget`)
     and a lower `max_tool_rounds_override` so Phase 2 stays bounded.
+
+    system_prompt: the system message to send. Replay passes
+    `agent.prompts.REPLAY_SYSTEM_PROMPT` and the webhook investigator passes
+    `agent.prompts.WEBHOOK_SYSTEM_PROMPT`, so each path gets one output
+    contract. When omitted, the per-server prompt from `build_system_prompt`
+    is used.
 
     incident_id: When set (or when the response self-reports one via
     `### Addresses incident #N` and that self-report passes
@@ -1186,8 +1193,10 @@ def run_llm_analysis(
         server_id = get_server_registry().get_default_server_id()
 
     # Per-server system prompt (P3-2): real MySQL version + platform for
-    # this server_id, instead of the hardcoded constant.
-    system_prompt = build_system_prompt(server_id)
+    # this server_id, instead of the hardcoded constant. Callers with their
+    # own output contract (replay, webhook investigator) pass one in.
+    if system_prompt is None:
+        system_prompt = build_system_prompt(server_id)
 
     from agent.tools import set_current_server, set_current_budget
     try:

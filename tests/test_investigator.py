@@ -138,7 +138,7 @@ class TestPhase1Triage:
         # alert is non-critical => should not proceed.
         _, inv_id = _seed_alert_and_investigation(alert_type="default", severity="warning")
         # Patch LLM to fail if called; this path should not call it.
-        with patch("agent.llm_agent.run_llm_analysis") as mock_llm:
+        with patch("agent.llm_agent.run_llm_analysis", autospec=True) as mock_llm:
             INV.run_investigation(inv_id)
             mock_llm.assert_not_called()
         conn, _ = mon_db_ctx
@@ -163,7 +163,7 @@ class TestPhase1Triage:
             "### Confidence: 0.9\n"  # P3-1: header form, not a bullet
         )
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "critical", "analysis_id": 42},
         ) as mock_llm:
             INV.run_investigation(inv_id)
@@ -211,7 +211,7 @@ class TestPhase2:
             "### Confidence: 0.9\n"  # P3-1: header form, not a bullet
         )
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "warning", "analysis_id": 7},
         ):
             INV.run_investigation(inv_id)
@@ -239,7 +239,7 @@ class TestPhase2:
             "### Confidence: 0.4\n"  # P3-1: header form, not a bullet
         )
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "warning", "analysis_id": 8},
         ):
             INV.run_investigation(inv_id)
@@ -255,7 +255,7 @@ class TestPhase2:
         self._seed_correlator_signal(conn)
         _, inv_id = _seed_alert_and_investigation(severity="critical")
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             side_effect=RuntimeError("No LLM backend configured"),
         ):
             INV.run_investigation(inv_id)
@@ -275,7 +275,7 @@ class TestPhase2:
         self._seed_correlator_signal(conn)
         _, inv_id = _seed_alert_and_investigation(severity="critical")
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             side_effect=ValueError("LLM blew up"),
         ):
             INV.run_investigation(inv_id)  # must not raise
@@ -350,7 +350,7 @@ class TestDispatchChannelPayload:
                 sent.append(alert)
 
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "warning", "analysis_id": 7},
         ), patch("alerting.engine._build_channels", return_value={"fake": _FakeChannel()}):
             INV.run_investigation(inv_id)
@@ -390,7 +390,7 @@ class TestDispatchChannelPayload:
             def send(self, alert):
                 sent.append(alert)
 
-        with patch("agent.llm_agent.run_llm_analysis") as mock_llm, \
+        with patch("agent.llm_agent.run_llm_analysis", autospec=True) as mock_llm, \
              patch("alerting.engine._build_channels", return_value={"fake": _FakeChannel()}):
             INV.run_investigation(inv_id)
             mock_llm.assert_not_called()

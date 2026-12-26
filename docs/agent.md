@@ -79,6 +79,17 @@ state report is a Markdown document with three sections:
 Plus a "Recent incidents" block (introduced with incident replay) so
 routine analyses see unresolved incidents from the last 24 h.
 
+## Replay prompt
+
+`seeql replay` (and the MCP replay tools) send the window's timeline to
+the LLM with `REPLAY_SYSTEM_PROMPT`; the webhook investigator's Phase 2
+uses `WEBHOOK_SYSTEM_PROMPT`. Each timeline category is sampled evenly
+across the window so a busy day stays a bounded prompt: at most 100
+anomalies, 50 lock waits, 50 DDL changes, 20 deadlocks and 10
+`Threads_running` samples. When a category is sampled, the timeline
+opens with a line saying how many rows it shows out of the total (for
+anomalies, also a count per metric).
+
 ## Analysis lifecycle
 
 ```

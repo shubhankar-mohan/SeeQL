@@ -148,9 +148,52 @@ def _pad_window(from_ts: str, to_ts: str, minutes: int = 5) -> tuple[str, str]:
         return from_ts, to_ts
 
 
+# Most lines each category contributes to the timeline. The timeline is
+# the replay prompt, and a busy day has tens of thousands of anomaly rows and
+# thousands of deadlock snapshots, so every category is sampled evenly
+# across the window. The counts in events_by_category stay exact, and the
+# timeline says how many lines it left out.
+_MAX_TIMELINE_LINES = {
+    "anomalies": 100,
+    "lock_waits": 50,
+    "ddl_changes": 50,
+    "deadlocks": 20,
+    "threads_samples": 10,
+}
+
+
+def _sample_evenly(rows, cap: int) -> tuple[list, int]:
+    """Return (at most `cap` rows evenly spaced across `rows`, total count).
+
+    Streams `rows` in one pass and keeps O(cap) of them: it keeps every
+    `step`-th row and doubles `step` whenever the buffer passes 2*cap. The
+    first row is always kept, so the event that opened the window is never
+    dropped.
+    """
+    kept: list = []
+    step = 1
+    total = 0
+    for i, row in enumerate(rows):
+        total = i + 1
+        if i % step == 0:
+            kept.append(row)
+            if len(kept) > 2 * cap:
+                kept = kept[::2]
+                step *= 2
+    if len(kept) > cap:
+        last = len(kept) - 1
+        kept = [kept[round(k * last / (cap - 1))] for k in range(cap)] if cap > 1 else kept[:1]
+    return kept, total
+
+
 def _build_timeline(server_id: str, from_ts: str, to_ts: str) -> tuple[str, dict]:
-    """Run all timeline queries, interleave by timestamp, return markdown + counts."""
+    """Run all timeline queries, interleave by timestamp, return markdown + counts.
+
+    Each category is capped at `_MAX_TIMELINE_LINES` (sampled evenly across
+    the window); `counts` always carries the full per-category totals.
+    """
     events: list[tuple[str, str]] = []
+    notes: list[str] = []
     counts = {
         "anomalies": 0,
         "lock_waits": 0,
@@ -159,10 +202,30 @@ def _build_timeline(server_id: str, from_ts: str, to_ts: str) -> tuple[str, dict
         "threads_samples": 0,
     }
 
+    def _note_sampled(category: str, shown: int, total: int, detail: str = "") -> None:
+        if shown < total:
+            notes.append(
+                f"_{category}: showing {shown} of {total} {category} "
+                f"(evenly sampled across the window){detail}_"
+            )
+
     q_from, q_to = _pad_window(from_ts, to_ts)
 
     with get_mon_reader() as conn:
-        for row in conn.execute(_TIMELINE_ANOMALIES, (server_id, q_from, q_to)):
+        # Anomalies: sampled, plus a per-metric tally so the model still sees
+        # which metrics dominated the window.
+        by_metric: dict[str, list] = {}
+
+        def _anomaly_rows():
+            for row in conn.execute(_TIMELINE_ANOMALIES, (server_id, q_from, q_to)):
+                tally = by_metric.setdefault(row["metric_name"], [0, 0.0])
+                tally[0] += 1
+                tally[1] = max(tally[1], abs(row["z_score"] or 0))
+                yield row
+
+        rows, total = _sample_evenly(_anomaly_rows(), _MAX_TIMELINE_LINES["anomalies"])
+        counts["anomalies"] = total
+        for row in rows:
             # current_value/baseline_mean/z_score are NOT NULL in schema.sql
             # today, but guard the format specs anyway (`or 0`) -- a NULL
             # here used to raise TypeError and take down the WHOLE timeline
@@ -175,59 +238,73 @@ def _build_timeline(server_id: str, from_ts: str, to_ts: str) -> tuple[str, dict
                 f"z={row['z_score'] or 0:.1f}, "
                 f"{row['direction']})",
             ))
-            counts["anomalies"] += 1
-
-        # Lock waits: downsample like threads_running below (P1-14) -- a real
-        # lock cascade (the exact incident type replay exists to explain)
-        # can produce thousands of rows, one per polling cycle. Redact the
-        # waiting query text (P0-9) as it goes into the timeline.
-        lock_rows = list(
-            conn.execute(_TIMELINE_LOCK_WAITS, (server_id, q_from, q_to))
+        top = sorted(by_metric.items(), key=lambda kv: -kv[1][0])[:10]
+        _note_sampled(
+            "anomalies", len(rows), total,
+            "; by metric: " + ", ".join(
+                f"{name}: {n} (max |z| {z:.1f})" for name, (n, z) in top
+            ),
         )
-        counts["lock_waits"] = len(lock_rows)
-        lock_step = max(1, len(lock_rows) // 50)
-        for i, row in enumerate(lock_rows):
-            if i % lock_step == 0:
-                wq = (maybe_redact(row["waiting_query"]) or "")[:80]
-                events.append((
-                    row["ts"],
-                    f"**LOCK** pid={row['waiting_pid']} waiting {row['wait_seconds']}s "
-                    f"for pid={row['blocking_pid']} — `{wq}`",
-                ))
 
-        for row in conn.execute(_TIMELINE_DDL, (server_id, q_from, q_to)):
+        # Lock waits (P1-14): a real lock cascade -- the exact incident type
+        # replay exists to explain -- produces one row per polling cycle.
+        # Redact the waiting query text (P0-9) as it goes into the timeline.
+        rows, total = _sample_evenly(
+            conn.execute(_TIMELINE_LOCK_WAITS, (server_id, q_from, q_to)),
+            _MAX_TIMELINE_LINES["lock_waits"],
+        )
+        counts["lock_waits"] = total
+        for row in rows:
+            wq = (maybe_redact(row["waiting_query"]) or "")[:80]
+            events.append((
+                row["ts"],
+                f"**LOCK** pid={row['waiting_pid']} waiting {row['wait_seconds']}s "
+                f"for pid={row['blocking_pid']} — `{wq}`",
+            ))
+        _note_sampled("lock_waits", len(rows), total)
+
+        rows, total = _sample_evenly(
+            conn.execute(_TIMELINE_DDL, (server_id, q_from, q_to)),
+            _MAX_TIMELINE_LINES["ddl_changes"],
+        )
+        counts["ddl_changes"] = total
+        for row in rows:
             events.append((
                 row["ts"],
                 f"**DDL** {row['change_type']} on `{row['table_schema']}.{row['table_name']}`",
             ))
-            counts["ddl_changes"] += 1
+        _note_sampled("ddl_changes", len(rows), total)
 
-        for row in conn.execute(_TIMELINE_DEADLOCKS, (server_id, q_from, q_to)):
+        rows, total = _sample_evenly(
+            conn.execute(_TIMELINE_DEADLOCKS, (server_id, q_from, q_to)),
+            _MAX_TIMELINE_LINES["deadlocks"],
+        )
+        counts["deadlocks"] = total
+        for row in rows:
             events.append((
                 row["ts"],
                 "**DEADLOCK** — see innodb_status_snapshots for full graph",
             ))
-            counts["deadlocks"] += 1
+        _note_sampled("deadlocks", len(rows), total)
 
-        # Threads: only emit every Nth sample to avoid drowning the LLM
-        threads_rows = list(
-            conn.execute(_TIMELINE_THREADS, (server_id, q_from, q_to))
+        # Threads: a handful of samples show the shape; more drown the LLM.
+        rows, total = _sample_evenly(
+            conn.execute(_TIMELINE_THREADS, (server_id, q_from, q_to)),
+            _MAX_TIMELINE_LINES["threads_samples"],
         )
-        counts["threads_samples"] = len(threads_rows)
-        step = max(1, len(threads_rows) // 10)
-        for i, row in enumerate(threads_rows):
-            if i % step == 0:
-                events.append((
-                    row["ts"],
-                    f"_threads_running_ = {row['raw_value']}",
-                ))
+        counts["threads_samples"] = total
+        for row in rows:
+            events.append((
+                row["ts"],
+                f"_threads_running_ = {row['raw_value']}",
+            ))
 
     events.sort(key=lambda e: e[0])
 
     if not events:
         return ("_No events recorded in this window._", counts)
 
-    lines = [f"- `{ts}` — {msg}" for ts, msg in events]
+    lines = notes + ([""] if notes else []) + [f"- `{ts}` — {msg}" for ts, msg in events]
     return ("\n".join(lines), counts)
 
 
