@@ -163,9 +163,13 @@ def _config(db_path, **slow_loop):
 
 
 @pytest.fixture
-def mon(mon_db):
+def mon(mon_db, monkeypatch):
     _, db_path = mon_db
     config_module._config = _config(db_path)
+    # Readers that take no server resolve the default one from the registry;
+    # another test's registry would point them at its servers.
+    import config.server_registry as server_registry
+    monkeypatch.setattr(server_registry, "_registry", None)
     return db_path
 
 
