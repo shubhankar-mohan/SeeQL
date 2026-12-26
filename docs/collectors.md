@@ -35,7 +35,7 @@ Aggregated stats; the bulk of what the LLM agent sees.
 | `execution_stages` | `performance_schema.events_stages_summary_global_by_event_name` | `execution_stage_snapshots` | Time breakdown per execution stage |
 | `explain_capture` | `EXPLAIN FORMAT=JSON <top queries>` | `explain_plans` | Auto-EXPLAIN for the top-N expensive queries |
 | `gcp_metrics` (opt.) | Cloud Monitoring API | `gcp_metric_snapshots` | CPU, memory, disk, network for Cloud SQL |
-| `gcp_slow_log` (opt.) | Cloud Logging API | `slow_query_samples` | Cloud SQL slow query log |
+| `gcp_slow_log` (opt.) | Cloud Logging API | `slow_query_log` | Cloud SQL slow query log: each entry once, at its own timestamp, up to 5000 per cycle (the rest next cycle) |
 
 GCP collectors require the `[gcp]` extra AND a configured
 `gcp.project_id` — see [E003](errors/E003.md) for fallbacks.
