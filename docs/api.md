@@ -172,6 +172,13 @@ Errors: `401` bad signature, `404` webhooks/provider disabled or unknown
 provider, `422` the alert names no monitored server, `429` rate-limited or
 too many concurrent investigations for the server.
 
+**Rate limits.** Two token buckets guard the endpoint:
+`webhooks.ip_rate_limit_per_minute` (default 240) per client IP, checked
+before the signature, and `webhooks.rate_limit_per_minute` (default 60)
+per provider, checked after it, so unsigned floods can't use up the
+provider's budget. `0` turns a limit off; a missing, negative or
+non-numeric value means the default.
+
 ### `GET /api/v1/investigations/recent`
 
 Query params: `limit` (default 10, max 50), `status`, `server`.

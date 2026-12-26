@@ -71,6 +71,18 @@ def _take_token(store: dict, key: str, rate_per_minute: int) -> bool:
         return False
 
 
+def _rate_per_minute(cfg: dict, key: str, default: int) -> int:
+    """A rate limit from config: 0 turns it off; a missing, negative or
+    non-numeric value means `default`."""
+    try:
+        rate = int(cfg.get(key))
+    except (TypeError, ValueError):
+        if cfg.get(key) is not None:
+            logger.warning(f"webhooks.{key}: {cfg.get(key)!r} is not a number, using {default}")
+        return default
+    return default if rate < 0 else rate
+
+
 def _check_rate_limit(provider: str, rate_per_minute: int) -> bool:
     """Per-provider post-auth rate limit."""
     return _take_token(_buckets, provider, rate_per_minute)
@@ -300,7 +312,7 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     # set webhooks.trust_proxy=true so the real client IP is read from
     # X-Forwarded-For (otherwise all requests share the proxy's single bucket).
     client_ip = _resolve_client_ip(request, bool(cfg.get("trust_proxy", False)))
-    ip_rate = int(cfg.get("ip_rate_limit_per_minute", 240) or 240)
+    ip_rate = _rate_per_minute(cfg, "ip_rate_limit_per_minute", 240)
     if not _check_ip_rate_limit(client_ip, ip_rate):
         raise HTTPException(status_code=429, detail="rate limit exceeded")
 
@@ -329,7 +341,7 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     # Rate-limit AFTER authentication only. Consuming a token before verifying
     # the signature lets unauthenticated garbage drain the per-provider bucket
     # and 429 legitimate signed alerts. Only authenticated requests pay.
-    rate = int(cfg.get("rate_limit_per_minute", 60) or 60)
+    rate = _rate_per_minute(cfg, "rate_limit_per_minute", 60)
     if not _check_rate_limit(provider, rate):
         raise HTTPException(status_code=429, detail="rate limit exceeded")
 
