@@ -5,6 +5,9 @@ import logging
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from fastapi import HTTPException
+
 from config import get_mon_db_config
 
 logger = logging.getLogger(__name__)
@@ -17,6 +20,20 @@ RANGE_MAP = {
     "7d": timedelta(days=7),
     "30d": timedelta(days=30),
 }
+# Longest window a custom from/to may ask for: the largest preset.
+MAX_RANGE = RANGE_MAP["30d"]
+
+
+def _parse_utc(value: str, name: str) -> datetime:
+    """An ISO8601 bound as naive UTC; a 422 if it isn't one."""
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422,
+                            detail=f"'{name}' must be an ISO8601 timestamp")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
 
 # One read-only connection per thread (separate from the writer). FastAPI runs
 # sync routes on a thread pool; a single connection shared by every request
@@ -61,12 +78,17 @@ def parse_time_range(
 
     Two modes:
     1. Preset: `range_str` in {"1h","6h","24h","7d","30d"} → last N from now.
-    2. Custom: `from_ts` + `to_ts` as ISO8601 → exact window.
+    2. Custom: `from_ts` + `to_ts` as ISO8601 → that window, in naive UTC
+       (the stored format; no offset means UTC). A window longer than
+       MAX_RANGE keeps its end and is cut to MAX_RANGE; an unparseable
+       bound is a 422 (compared as text, `from=0&to=9` matched everything).
 
     If both are supplied, custom wins. If neither, defaults to 24h.
     """
     if from_ts and to_ts:
-        return from_ts, to_ts
+        start, end = _parse_utc(from_ts, "from"), _parse_utc(to_ts, "to")
+        start = max(start, end - MAX_RANGE)
+        return start.isoformat(), end.isoformat()
     delta = RANGE_MAP.get(range_str)
     if delta is None:
         delta = RANGE_MAP["24h"]

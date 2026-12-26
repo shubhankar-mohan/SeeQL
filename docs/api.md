@@ -62,7 +62,7 @@ Response:
 | `GET` | `/data/global-status` | Latest global status deltas |
 | `GET` | `/api/v1/queries/top` | Top queries by total time |
 | `GET` | `/api/v1/queries/regressions` | Queries with recent regression factor > threshold |
-| `GET` | `/api/v1/locks/history` | Lock waits over a time window |
+| `GET` | `/api/v1/locks/history` | Lock waits over a time window, per `bucket=1m\|5m\|1h` (default `5m`) |
 | `GET` | `/api/v1/schema/table-sizes` | Table sizes + row counts |
 | `GET` | `/api/v1/schemas` | Distinct schemas + tables observed in digests / table-IO |
 | `GET` | `/api/v1/metrics/threads` | `Threads_running` / `Threads_connected` time series |
@@ -70,7 +70,9 @@ Response:
 Most query endpoints accept:
 
 - `range=1h|24h|7d|30d` — preset window
-- `from=<ISO>&to=<ISO>` — custom window
+- `from=<ISO>&to=<ISO>` — custom window, UTC unless an offset is given;
+  at most 30 days (a longer one keeps `to` and starts 30 days before it);
+  a bound that isn't ISO8601 is a `422`
 - `server=<id>` — multi-server deployments
 - `schema=<name>&table=<name>` — filter (approximate for lock queries)
 - `limit=<n>` — row cap

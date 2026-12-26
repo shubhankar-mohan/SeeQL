@@ -292,16 +292,16 @@ def _update_buffer_pool(conn, server_id):
         _clear(mysql_buffer_pool_dirty_pages, mysql_buffer_pool_free, server_id=server_id)
         return
 
+    # Summed over buffer-pool instances (one row each per snapshot).
     row = conn.execute("""
-        SELECT dirty_pages, free_buffers
+        SELECT SUM(dirty_pages) AS dirty_pages, SUM(free_buffers) AS free_buffers
         FROM buffer_pool_snapshots
         WHERE server_id = ?
           AND snapshot_time = (
               SELECT MAX(snapshot_time) FROM buffer_pool_snapshots WHERE server_id = ?
           )
-        LIMIT 1
     """, (server_id, server_id)).fetchone()
-    if row:
+    if row and row["dirty_pages"] is not None:
         mysql_buffer_pool_dirty_pages.labels(server=server_id).set(row["dirty_pages"] or 0)
         mysql_buffer_pool_free.labels(server=server_id).set(row["free_buffers"] or 0)
     else:

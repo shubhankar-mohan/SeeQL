@@ -282,11 +282,14 @@ def metrics_buffer_pool_pages(
     """
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
+    # One point per snapshot: MySQL reports a row per buffer-pool instance.
     sql = f"""
-        SELECT snapshot_time, dirty_pages, free_buffers, database_pages
+        SELECT snapshot_time, SUM(dirty_pages) AS dirty_pages,
+               SUM(free_buffers) AS free_buffers, SUM(database_pages) AS database_pages
         FROM buffer_pool_snapshots
         WHERE snapshot_time BETWEEN ? AND ?
           {_sf(server)}
+        GROUP BY snapshot_time
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -327,17 +330,24 @@ def locks_history(
     """Lock wait counts bucketed over time."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
-    bucket_map = {"1m": "%Y-%m-%d %H:%M", "5m": "%Y-%m-%d %H:%M", "1h": "%Y-%m-%d %H"}
-    fmt = bucket_map.get(bucket, "%Y-%m-%d %H:%M")
+    # Bucket labels: 'YYYY-MM-DD HH:MM' (1m, and 5m floored to :00/:05/...)
+    # or 'YYYY-MM-DD HH' (1h). Unknown values fall back to 5m.
+    bucket_exprs = {
+        "1m": "strftime('%Y-%m-%d %H:%M', snapshot_time)",
+        "5m": ("strftime('%Y-%m-%d %H:', snapshot_time) || "
+               "printf('%02d', CAST(strftime('%M', snapshot_time) AS INTEGER) / 5 * 5)"),
+        "1h": "strftime('%Y-%m-%d %H', snapshot_time)",
+    }
+    expr = bucket_exprs.get(bucket, bucket_exprs["5m"])
     sql = f"""
-        SELECT strftime('{fmt}', snapshot_time) as bucket,
+        SELECT {expr} as bucket,
                COUNT(*) as lock_count,
                MAX(wait_seconds) as max_wait,
                AVG(wait_seconds) as avg_wait
         FROM lock_wait_snapshots
         WHERE snapshot_time BETWEEN ? AND ?
           {_sf(server)}
-        GROUP BY strftime('{fmt}', snapshot_time)
+        GROUP BY 1
         ORDER BY bucket ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
