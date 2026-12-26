@@ -11,6 +11,7 @@ state_builder's trx_query render and the live/slow-log/explain tool result
 fields — not just that the helper function works in isolation.
 """
 
+import json
 from unittest.mock import MagicMock
 
 import config as config_module
@@ -491,3 +492,88 @@ class TestExplainQueryRedaction:
             {"query": "SELECT * FROM users WHERE id = 42"}
         )
         assert result["query"] == "SELECT * FROM users WHERE id = 42"
+
+
+# ---------------------------------------------------------------------------
+# Comments and unquoted emails
+# ---------------------------------------------------------------------------
+
+EMAIL = "priya.sharma@example.com"
+
+
+class TestRedactComments:
+    """Applications tag statements with comments (`/* user=... */`, ORM
+    markers, `-- request ...`). Their text reached the LLM tools and MCP
+    slow-log search verbatim: only quoted strings, numbers and hex were
+    masked."""
+
+    def test_block_comment_masked(self):
+        out = redact_sql(f"SELECT * FROM users WHERE id = 7 /* {EMAIL} */")
+        assert EMAIL not in out
+        assert out == "SELECT * FROM users WHERE id = ? /* ? */"
+
+    def test_leading_block_comment_with_quote_inside(self):
+        out = redact_sql(f"/* it's {EMAIL} */ SELECT name FROM t WHERE a = 'x'")
+        assert out == "/* ? */ SELECT name FROM t WHERE a = '?'"
+
+    def test_optimizer_hint_keeps_its_marker(self):
+        out = redact_sql("SELECT /*+ INDEX(t idx_email) */ id FROM t")
+        assert out == "SELECT /*+ ? */ id FROM t"
+
+    def test_unterminated_block_comment_masked_to_end(self):
+        out = redact_sql(f"SELECT 1 /* caller {EMAIL}")
+        assert EMAIL not in out and out.startswith("SELECT ? /*")
+
+    def test_dash_dash_comment_masked_to_end_of_line(self):
+        out = redact_sql(f"SELECT id FROM t -- {EMAIL}\nWHERE a = 1")
+        assert out == "SELECT id FROM t -- ?\nWHERE a = ?"
+
+    def test_hash_comment_masked_to_end_of_line(self):
+        out = redact_sql(f"SELECT id FROM t # {EMAIL}\nWHERE a = 1")
+        assert out == "SELECT id FROM t # ?\nWHERE a = ?"
+
+    def test_double_dash_without_space_is_not_a_comment(self):
+        # In MySQL `--` starts a comment only when followed by whitespace.
+        assert redact_sql("SELECT a--b FROM t") == "SELECT a--b FROM t"
+
+    def test_comment_markers_inside_strings_stay_strings(self):
+        out = redact_sql("SELECT id FROM t WHERE note = 'a -- b # c /* d */' AND x = 2")
+        assert out == "SELECT id FROM t WHERE note = '?' AND x = ?"
+
+    def test_backtick_identifiers_untouched(self):
+        assert redact_sql("SELECT `col#1` FROM `t--x`") == "SELECT `col#1` FROM `t--x`"
+
+    def test_unquoted_email_masked(self):
+        out = redact_sql(f"SELECT * FROM users WHERE email = {EMAIL}")
+        assert EMAIL not in out
+        assert out == "SELECT * FROM users WHERE email = ?"
+
+    def test_unterminated_string_masked(self):
+        # Collected statement text is often cut at a fixed length mid-literal.
+        out = redact_sql(f"SELECT * FROM users WHERE email = '{EMAIL}")
+        assert EMAIL not in out
+
+    def test_slow_log_search_masks_comment(self, mon_db):
+        conn, db_path = mon_db
+        TestSearchSlowLog._seed(conn, f"SELECT * FROM users WHERE id = 3 /* {EMAIL} */")
+        config_module._config = {
+            "monitoring_db": {"path": str(db_path), "wal_mode": False, "busy_timeout_ms": 5000},
+            "agent": {},
+        }
+        from agent import tools as agent_tools
+        result = agent_tools._tool_search_slow_log({"keyword": "example.com"})
+        assert result["entries"][0]["sql"] == "SELECT * FROM users WHERE id = ? /* ? */"
+
+    def test_live_processlist_masks_comment(self, monkeypatch):
+        from agent import tools as agent_tools
+        config_module._config = {"agent": {}}
+        monkeypatch.setattr(
+            agent_tools, "get_prod_connection",
+            lambda server_id=None: _mock_prod_cursor([
+                {"pid": 10, "user": "app", "db": "shop", "command": "Query",
+                 "state": "executing", "time_sec": 5,
+                 "query": f"SELECT * FROM users WHERE email = '{EMAIL}' /* {EMAIL} */"},
+            ]),
+        )
+        result = agent_tools._tool_get_live_processlist({})
+        assert EMAIL not in json.dumps(result)

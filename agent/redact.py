@@ -9,9 +9,11 @@ echoed query text. All of that can carry literal values from the workload —
 emails, phone numbers, internal IDs — which is customer data, not schema
 metadata.
 
-`redact_sql` masks literal values (quoted strings, numbers, hex blobs) while
-leaving keywords, identifiers, and structure intact, so the model still sees
-enough to reason about the query shape. `maybe_redact` is the call site
+`redact_sql` masks literal values (quoted strings, numbers, hex blobs),
+comment text (`/* ... */`, `-- ...`, `# ...` — applications tag statements
+with user ids and emails there) and unquoted email addresses, while leaving
+keywords, identifiers, and structure intact, so the model still sees enough
+to reason about the query shape. `maybe_redact` is the call site
 helper: it reads `agent.redact_sql_literals` from config on every call (so
 config changes/test monkeypatches take effect immediately) and applies
 `redact_sql` only when the flag is on. The flag defaults to True — redaction
@@ -32,20 +34,48 @@ from config import get_config
 # quotes), so it carries workload data and must be masked. (Under the rare
 # ANSI_QUOTES sql_mode `"..."` is instead an identifier — SeeQL targets the
 # default mode, so masking it there is an acceptable, safe over-redaction.)
-_STRING = re.compile(r"'(?:[^'\\]|\\.)*'" + r'|"(?:[^"\\]|\\.)*"')
-_NUMBER = re.compile(r"\b\d+(?:\.\d+)?\b")
-_HEXBLOB = re.compile(r"\b0x[0-9a-fA-F]+\b")
+#
+# One left-to-right tokenizer so the first construct wins at each position:
+# a `--` inside a string stays part of the string, a quote inside a comment
+# can't open a "string" that swallows the real ones after it, and backtick
+# identifiers are left alone. Strings and block comments that run off the
+# end of the text (statement text is often cut at a fixed length) are
+# masked to the end.
+_TOKEN = re.compile(
+    r"(?P<str>'(?:[^'\\]|\\.)*(?:'|$)|\"(?:[^\"\\]|\\.)*(?:\"|$))"
+    r"|(?P<ident>`[^`]*`)"
+    r"|(?P<block>/\*(?P<hint>\+)?.*?(?:\*/|$))"
+    # `--` starts a comment only when followed by whitespace (MySQL rule).
+    r"|(?P<line>(?P<lead>--(?=\s|$)|\#)[^\n]*)"
+    # Bounded (RFC length limits) so a long unbroken run of word characters
+    # can't make the scan quadratic.
+    r"|(?P<email>[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24})"
+    r"|(?P<hex>\b0x[0-9a-fA-F]+\b)"
+    r"|(?P<num>\b\d+(?:\.\d+)?\b)",
+    re.DOTALL,
+)
+
+
+def _mask_token(m: re.Match) -> str:
+    if m.group("str") is not None:
+        return "'?'"
+    if m.group("ident") is not None:
+        return m.group("ident")
+    if m.group("block") is not None:
+        return "/*+ ? */" if m.group("hint") else "/* ? */"
+    if m.group("line") is not None:
+        return f"{m.group('lead')} ?"
+    return "?"  # email, hex blob, number
 
 
 def redact_sql(sql: str | None) -> str | None:
-    """Mask literal values in SQL text (strings, numbers, hex blobs) while
-    keeping structure readable. Used before statement text reaches an LLM
-    prompt when agent.redact_sql_literals is on."""
+    """Mask literal values in SQL text (strings, numbers, hex blobs),
+    comment text and unquoted emails while keeping structure readable. Used
+    before statement text reaches an LLM prompt when
+    agent.redact_sql_literals is on."""
     if not sql:
         return sql
-    out = _STRING.sub("'?'", sql)
-    out = _HEXBLOB.sub("?", out)
-    return _NUMBER.sub("?", out)
+    return _TOKEN.sub(_mask_token, sql)
 
 
 def maybe_redact(sql: str | None) -> str | None:
