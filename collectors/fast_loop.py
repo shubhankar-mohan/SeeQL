@@ -14,7 +14,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from collectors.base import BaseCollector
+from collectors.base import BaseCollector, run_collectors
 from collectors import queries
 from config import get_excluded_schemas_sql, get_limits
 from storage import writer
@@ -154,8 +154,5 @@ FAST_COLLECTORS = [
 
 
 def run_fast_loop(ctx: ServerContext | None = None) -> dict[str, bool]:
-    """Run all fast-loop collectors independently."""
-    results = {}
-    for collector in FAST_COLLECTORS:
-        results[collector.name] = collector.run(ctx)
-    return results
+    """Run all fast-loop collectors independently (see run_collectors)."""
+    return run_collectors(FAST_COLLECTORS, ctx)

@@ -6,6 +6,8 @@ All collectors inherit from BaseCollector. It provides:
     - Error isolation (one collector failing doesn't kill others)
     - Retry logic for transient failures (connection drops, timeouts)
     - Timing and logging for each collection run
+    - run_collectors(): a loop's collectors for one server, stopping the
+      MySQL ones after the server could not be reached
 
 Subclasses implement:
     - name: Human-readable name for logging.
@@ -41,6 +43,20 @@ TRANSIENT_ERRORS = {
 }
 
 
+# Errors meaning no session could be had at all: refused / timed out
+# (2003), local socket (2002), unknown host (2005), too many connections
+# (1040), access denied (1045). The next collector would get the same.
+_UNREACHABLE_ERRNOS = {2002, 2003, 2005, 1040, 1045}
+
+
+def _is_unreachable(e: mysql.connector.Error) -> bool:
+    """The server could not be reached (or every pooled connection is in
+    use), as opposed to a query failing on a working connection."""
+    if isinstance(e, mysql.connector.errors.PoolError):
+        return True
+    return getattr(e, "errno", None) in _UNREACHABLE_ERRNOS
+
+
 def _is_transient(e: mysql.connector.Error) -> bool:
     """Connection churn worth a retry, as opposed to a broken query.
 
@@ -58,6 +74,10 @@ def _is_transient(e: mysql.connector.Error) -> bool:
 
 
 class BaseCollector(ABC):
+
+    # Whether collect() queries the monitored MySQL. Collectors that don't
+    # (Cloud Monitoring / Logging) still run when MySQL can't be reached.
+    uses_mysql = True
 
     @property
     @abstractmethod
@@ -103,6 +123,11 @@ class BaseCollector(ABC):
         Returns:
             True if successful, False if all attempts failed.
         """
+        return self.run_checked(ctx)[0]
+
+    def run_checked(self, ctx: ServerContext | None = None) -> tuple[bool, bool]:
+        """run(), also saying whether it failed because the server could not
+        be reached: (succeeded, unreachable)."""
         if ctx is None:
             from config.server_registry import get_server_registry
             registry = get_server_registry()
@@ -119,13 +144,13 @@ class BaseCollector(ABC):
 
                 if not data:
                     logger.debug(f"[{self.name}] No data collected.")
-                    return True
+                    return True, False
 
                 self.store(data)
 
                 elapsed = time.monotonic() - start
                 logger.info(f"[{self.name}] Complete in {elapsed:.2f}s")
-                return True
+                return True, False
 
             except mysql.connector.Error as e:
                 elapsed = time.monotonic() - start
@@ -144,7 +169,7 @@ class BaseCollector(ABC):
                     f"[{self.name}] FAILED after {elapsed:.2f}s: {e}",
                     exc_info=True,
                 )
-                return False
+                return False, _is_unreachable(e)
 
             except Exception as e:
                 elapsed = time.monotonic() - start
@@ -152,6 +177,39 @@ class BaseCollector(ABC):
                     f"[{self.name}] FAILED after {elapsed:.2f}s: {e}",
                     exc_info=True,
                 )
-                return False
+                return False, False
 
-        return False
+        return False, False
+
+
+def run_collectors(collectors, ctx: ServerContext | None = None) -> dict[str, bool]:
+    """Run a loop's collectors for one server, each isolated from the others.
+
+    Once one fails because the server can't be reached (refused, timed out,
+    pool exhausted; after its own retries), the remaining MySQL collectors
+    are skipped for this cycle and reported as failed: each would spend the
+    same retries and backoff for nothing. Collectors that don't use MySQL
+    still run.
+    """
+    results: dict[str, bool] = {}
+    unreachable_at = None
+    skipped = []
+    for collector in collectors:
+        if unreachable_at is not None and collector.uses_mysql:
+            results[collector.name] = False
+            skipped.append(collector.name)
+            continue
+        if isinstance(collector, BaseCollector):
+            ok, unreachable = collector.run_checked(ctx)
+        else:  # a stand-in with only run()
+            ok, unreachable = collector.run(ctx), False
+        results[collector.name] = ok
+        if unreachable and collector.uses_mysql and unreachable_at is None:
+            unreachable_at = collector.name
+    if skipped:
+        sid = getattr(ctx, "server_id", None) or "default"
+        logger.warning(
+            f"[{sid}] MySQL unreachable ({unreachable_at} failed to connect); "
+            f"skipped {len(skipped)} collector(s) this cycle: {skipped}"
+        )
+    return results

@@ -118,7 +118,14 @@ scheduler:
 ```
 
 Each loop runs its servers concurrently (up to 4 at once) so one slow or
-unreachable server can't delay the others within a cycle. On top of that, a
+unreachable server can't delay the others within a cycle. A loop waits for
+its servers for at most 90% of its interval; a server still running then
+finishes in the background, and that loop skips it (with a warning) until it
+has, so the other servers keep their schedule. Within a server's cycle, once
+a collector fails because MySQL can't be reached (connection refused or
+timed out, unknown host, pool exhausted), the remaining MySQL collectors are
+skipped for that cycle instead of each retrying; Cloud Monitoring collectors
+still run. On top of that, a
 server that fails **every** collector for 3 consecutive cycles trips a
 per-server circuit breaker and is skipped entirely — no connection attempts
 at all — for `circuit_reset_cycles` further cycles, instead of being

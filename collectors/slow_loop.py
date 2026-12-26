@@ -17,7 +17,7 @@ import logging
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING
 
-from collectors.base import BaseCollector
+from collectors.base import BaseCollector, run_collectors
 from collectors import queries
 from collectors.rotation import (
     TableRotation, max_tables_per_cycle, table_filter_clause as _table_filter_clause,
@@ -490,8 +490,5 @@ SLOW_COLLECTORS = [
 
 
 def run_slow_loop(ctx: ServerContext | None = None) -> dict[str, bool]:
-    """Run all slow-loop collectors independently."""
-    results = {}
-    for collector in SLOW_COLLECTORS:
-        results[collector.name] = collector.run(ctx)
-    return results
+    """Run all slow-loop collectors independently (see run_collectors)."""
+    return run_collectors(SLOW_COLLECTORS, ctx)

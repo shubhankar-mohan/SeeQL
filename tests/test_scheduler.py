@@ -41,10 +41,12 @@ def reset_fleet_state():
     runner._server_failures.clear()
     runner._server_skip_until.clear()
     runner._cycle_count = 0
+    runner._in_flight.clear()
     yield
     runner._server_failures.clear()
     runner._server_skip_until.clear()
     runner._cycle_count = 0
+    runner._in_flight.clear()
 
 
 def _wire_two_servers(monkeypatch, fake_run_fast_loop):
@@ -161,3 +163,46 @@ class TestFastLoopFleetResilience:
         # Only 2 consecutive failures (cycles 3-4) — never reached 3, so the
         # circuit must still be closed.
         assert not runner._is_circuit_open(FAIL_SID, runner._cycle_count)
+
+
+class TestSlowServerTimeBudget:
+    """A server still collecting when the loop's time budget (90% of its
+    interval) runs out no longer holds up the loop: the others are done,
+    the loop returns, and that server is skipped until its run finishes
+    instead of being started a second time."""
+
+    def test_hung_server_does_not_hold_the_loop(self, monkeypatch):
+        release = threading.Event()
+        calls: list[str] = []
+
+        def fake_run_fast_loop(ctx):
+            calls.append(ctx.server_id)
+            if ctx.server_id == FAIL_SID:
+                release.wait(10)                  # a server that hangs
+            return {"processlist": True}
+
+        _wire_two_servers(monkeypatch, fake_run_fast_loop)
+        monkeypatch.setattr(runner, "_loop_budget", lambda loop_name: 0.3)
+
+        try:
+            start = time.monotonic()
+            runner._run_fast()
+            assert time.monotonic() - start < 2.0, "the loop waited for the hung server"
+            assert sorted(calls) == sorted([FAIL_SID, OK_SID])
+
+            calls.clear()
+            runner._run_fast()                    # A is still running: not started again
+            assert calls == [OK_SID]
+        finally:
+            release.set()
+
+        runner._in_flight[("fast", FAIL_SID)].result(timeout=5)
+        calls.clear()
+        runner._run_fast()                        # A finished: it runs again
+        assert sorted(calls) == sorted([FAIL_SID, OK_SID])
+
+    def test_budget_is_ninety_percent_of_the_interval(self, monkeypatch):
+        monkeypatch.setattr(runner, "get_intervals", lambda: {"fast_loop": 30, "slow_loop": 1800})
+        assert runner._loop_budget("fast") == pytest.approx(27)
+        assert runner._loop_budget("slow") == pytest.approx(1620)
+        assert runner._loop_budget("medium") == pytest.approx(270)   # default 300 s

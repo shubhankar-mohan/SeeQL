@@ -81,6 +81,8 @@ def _entry_time(entry, fallback: datetime) -> datetime:
 class GCPSlowLogCollector(BaseCollector):
     """Fetches slow query logs from GCP Cloud Logging."""
 
+    uses_mysql = False  # still runs when MySQL can't be reached
+
     def __init__(self):
         super().__init__()
         self._client = None

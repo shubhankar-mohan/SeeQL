@@ -49,6 +49,8 @@ METRICS = {
 class GCPMetricCollector(BaseCollector):
     """Fetches Cloud SQL metrics from GCP Cloud Monitoring API."""
 
+    uses_mysql = False  # still runs when MySQL can't be reached
+
     def __init__(self):
         super().__init__()
         self._client = None

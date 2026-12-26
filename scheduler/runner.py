@@ -11,7 +11,9 @@ Uses APScheduler to run collection loops at configured intervals:
 Multi-server fleet resilience (P1b-4): each loop runs its servers
 concurrently (a ThreadPoolExecutor, up to 4 at once) so one slow or
 unreachable server cannot starve the others within a single cycle — see
-_run_loop_over_servers. A server that fails EVERY collector for 3
+_run_loop_over_servers. A loop waits for its servers for at most 90% of its
+interval; a server still running then finishes in the background and is
+skipped by that loop until it has. A server that fails EVERY collector for 3
 consecutive cycles trips a per-server circuit breaker and is skipped
 entirely for `scheduler.circuit_reset_cycles` (default 10) further cycles,
 instead of being retried (and re-timing-out) every time.
@@ -24,7 +26,7 @@ checkpointed (TRUNCATE) to guarantee no pending writes are lost on restart.
 import logging
 import signal
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -67,6 +69,21 @@ _server_failures: dict[str, int] = {}
 _server_skip_until: dict[str, int] = {}
 _cycle_count = 0
 _circuit_lock = threading.Lock()
+
+# (loop name, server_id) -> that server's run of that loop, until it is done.
+# A loop stops waiting for its servers after _loop_budget() seconds; a server
+# still running then is not started again by that loop until it finishes.
+_in_flight: dict[tuple[str, str], Future] = {}
+_in_flight_lock = threading.Lock()
+_BUDGET_SHARE = 0.9
+_DEFAULT_INTERVALS = {"fast": 30, "medium": 300, "slow": 1800}
+
+
+def _loop_budget(loop_name: str) -> float:
+    """Seconds a loop waits for its servers: 90% of its interval, so the
+    loop returns before its next run is due."""
+    interval = get_intervals().get(f"{loop_name}_loop", _DEFAULT_INTERVALS.get(loop_name, 60))
+    return _BUDGET_SHARE * float(interval)
 
 
 def _install_signal_handlers():
@@ -211,6 +228,14 @@ def _run_loop_over_servers(run_loop_fn, loop_name: str, per_server_hook=None) ->
         if _is_circuit_open(ctx.server_id, cycle):
             logger.debug(f"{label} loop: circuit open for {ctx.server_id}, skipping this cycle")
             continue
+        with _in_flight_lock:
+            running = _in_flight.get((loop_name, ctx.server_id))
+        if running is not None and not running.done():
+            logger.warning(
+                f"{label} loop: {ctx.server_id} is still running from an earlier "
+                f"cycle; skipping it this cycle"
+            )
+            continue
         eligible.append(ctx)
 
     if not eligible:
@@ -239,14 +264,41 @@ def _run_loop_over_servers(run_loop_fn, loop_name: str, per_server_hook=None) ->
             except Exception as e:
                 logger.error(f"{label} loop post-hook failed for {sid}: {e}")
 
-    with ThreadPoolExecutor(max_workers=min(4, len(eligible))) as pool:
-        futures = {pool.submit(_process, ctx): ctx.server_id for ctx in eligible}
-        for future in as_completed(futures):
-            sid = futures[future]
-            try:
-                future.result()
-            except Exception as e:
-                logger.error(f"{label} loop: unexpected error processing {sid}: {e}")
+    pool = ThreadPoolExecutor(max_workers=min(4, len(eligible)),
+                              thread_name_prefix=f"seeql-{loop_name}")
+    futures = {}
+    with _in_flight_lock:
+        for ctx in eligible:
+            future = pool.submit(_process, ctx)
+            futures[future] = ctx.server_id
+            _in_flight[(loop_name, ctx.server_id)] = future
+    # Don't block on the pool: a server still running after the budget
+    # finishes in its worker thread while this loop returns.
+    pool.shutdown(wait=False)
+
+    budget = _loop_budget(loop_name)
+    done, not_done = wait(futures, timeout=budget)
+    for future in done:
+        try:
+            future.result()
+        except Exception as e:
+            logger.error(f"{label} loop: unexpected error processing {futures[future]}: {e}")
+    if not_done:
+        logger.warning(
+            f"{label} loop: {sorted(futures[f] for f in not_done)} still running after "
+            f"{budget:.0f}s; not waiting for them, they are skipped until they finish"
+        )
+
+
+def wait_for_collection(timeout: float) -> bool:
+    """Wait up to `timeout` seconds for server runs a loop stopped waiting
+    for (shutdown, before the final WAL checkpoint). True if none is left."""
+    with _in_flight_lock:
+        pending = [f for f in _in_flight.values() if not f.done()]
+    if not pending:
+        return True
+    _, not_done = wait(pending, timeout=timeout)
+    return not not_done
 
 
 def _run_alerts(loop_name: str = "fast"):
@@ -595,5 +647,7 @@ def run_scheduler():
             scheduler.shutdown(wait=True)
         except Exception as e:
             logger.warning(f"Scheduler shutdown error: {e}")
+        if not wait_for_collection(timeout=60):
+            logger.warning("A server's collection was still running at shutdown")
         _flush_sqlite()
         logger.info("Scheduler stopped cleanly.")
