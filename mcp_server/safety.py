@@ -3,9 +3,12 @@ MCP server safety rails.
 
 Four complementary guards:
 
-1. **Server allowlist** — tools accepting a `server` param reject servers
-   not in `mcp.allowed_servers`. Empty list = any server SeeQL knows
-   about is allowed.
+1. **Server allowlist** — every tool and resource checks the server it
+   will actually read against `mcp.allowed_servers`: an explicit `server`,
+   otherwise the registry default (also for tools without a `server`
+   parameter), or the row's server for id-based tools (incident,
+   investigation, replay, abort). List tools without `server` only list
+   allowed servers. Empty list = any server SeeQL knows about is allowed.
 
 2. **Session budget** — counts live-MySQL and explain_query calls against
    caps. Reuses the same mental model as `alerting.budget.Budget` (used by
@@ -99,17 +102,39 @@ class MCPSafety:
     # Server allowlist
     # -----------------------------------------------------------------
 
-    def check_server(self, server: str | None) -> None:
-        """Raise ToolRejected if `server` isn't allowed."""
-        if not self.allowed_servers:
-            return  # empty = any server OK
-        if server is None:
-            return  # None means "use registry default"; resolver handles it
-        if server not in self.allowed_servers:
+    def is_allowed(self, server_id: str | None) -> bool:
+        return not self.allowed_servers or server_id in self.allowed_servers
+
+    def require_allowed(self, server_id: str | None) -> None:
+        """Raise ToolRejected unless `server_id` (a resolved id) is allowed."""
+        if not self.is_allowed(server_id):
             raise ToolRejected(
-                f"server '{server}' is not in mcp.allowed_servers. "
+                f"server '{server_id}' is not in mcp.allowed_servers. "
                 f"Allowed: {sorted(self.allowed_servers)}"
             )
+
+    def resolve_server(self, server: str | None) -> str | None:
+        """The server a call will read, checked against the allowlist.
+
+        With an allowlist, None resolves to the registry default and that id
+        is checked (it used to skip the check and read the default anyway).
+        With no allowlist `server` is returned unchanged, and the tool
+        resolves None itself as before.
+        """
+        if not self.allowed_servers:
+            return server
+        sid = server or _default_server()
+        self.require_allowed(sid)
+        return sid
+
+    def check_server(self, server: str | None) -> None:
+        """Raise ToolRejected if `server` (None = the registry default)
+        isn't allowed."""
+        self.resolve_server(server)
+
+    def allowed_or_none(self) -> list[str] | None:
+        """The allowlist for SQL filters, or None when every server is allowed."""
+        return sorted(self.allowed_servers) or None
 
     # -----------------------------------------------------------------
     # Session budget
@@ -242,33 +267,58 @@ class ToolRejected(Exception):
 # Wrapper helper — used by every tool registration
 # ---------------------------------------------------------------------------
 
+def _default_server() -> str:
+    from config.server_registry import get_server_registry
+    return get_server_registry().get_default_server_id()
+
+
 def wrap_tool(
     safety: MCPSafety,
     tool_name: str,
     fn: Callable[..., Any],
+    *,
+    server_scoped: bool = True,
+    returns_list: bool = False,
 ) -> Callable[..., Any]:
     """
     Wrap a tool callable so every invocation goes through MCPSafety.
 
-    On ToolRejected: returns a dict `{"error": <msg>, "rejected_by": "mcp_safety"}`
-    so the MCP client/LLM receives a structured error.
+    `server_scoped` (the default) is for tools that read one server: an
+    explicit `server` kwarg or, when it is None or the tool has none, the
+    registry default. That resolved id is checked against the allowlist,
+    passed on as `server`, and bound as agent.tools' current server for the
+    call, so a tool without a `server` parameter reads the id that was
+    checked. Pass `server_scoped=False` for list and id-based tools, which
+    check an explicit `server` here and filter or check rows themselves.
+
+    On ToolRejected: returns `{"error": <msg>, "rejected_by": "mcp_safety"}`
+    (wrapped in a list when `returns_list`, so list-typed tools still return
+    a list) so the MCP client/LLM receives a structured error.
     """
     from functools import wraps
 
+    def _reject(msg: str, by: str):
+        err = {"error": msg, "rejected_by": by}
+        return [err] if returns_list else err
+
     @wraps(fn)
     def _wrapped(*args, **kwargs):
-        # Safety pre-checks. `server` may be either positional or keyword.
-        server = kwargs.get("server")
-        if server is None and args:
-            # Don't assume positional; only use if the function's first param
-            # is literally named 'server'. We leave that to introspection.
-            pass
+        resolved = None
         try:
-            safety.authorize(tool_name, server)
+            safety.check_rate(tool_name)
+            safety.check_action(tool_name)
+            if server_scoped:
+                resolved = safety.resolve_server(kwargs.get("server"))
+                if "server" in kwargs:
+                    kwargs["server"] = resolved
+            elif kwargs.get("server") is not None:
+                safety.require_allowed(kwargs["server"])
+            safety.check_budget(tool_name)
         except ToolRejected as e:
             logger.info(f"MCP tool {tool_name} rejected: {e}")
-            return {"error": str(e), "rejected_by": "mcp_safety"}
+            return _reject(str(e), "mcp_safety")
 
+        token = _bind_server(resolved)
         try:
             result = fn(*args, **kwargs)
             # Cache-first tools only consume the live budget when they actually
@@ -280,12 +330,36 @@ def wrap_tool(
                 safety.record_call(tool_name)
             return cap_response(result, safety.max_response_bytes)
         except ToolRejected as e:
-            return {"error": str(e), "rejected_by": "mcp_safety"}
+            logger.info(f"MCP tool {tool_name} rejected: {e}")
+            return _reject(str(e), "mcp_safety")
         except Exception as e:
             logger.exception(f"MCP tool {tool_name} raised: {e}")
-            return {"error": str(e), "rejected_by": "tool_exception"}
+            return _reject(str(e), "tool_exception")
+        finally:
+            _unbind_server(token)
 
     return _wrapped
+
+
+def _bind_server(server_id: str | None):
+    """Make `server_id` agent.tools' current server for one call (snapshot
+    tools without a `server` parameter read it). Returns a reset token."""
+    if server_id is None:
+        return None
+    from agent import tools as agent_tools
+    return agent_tools._current_server_id.set(server_id)
+
+
+def _unbind_server(token) -> None:
+    if token is None:
+        return
+    from agent import tools as agent_tools
+    try:
+        agent_tools._current_server_id.reset(token)
+    except ValueError:
+        # Token from another context (shouldn't happen: set and reset run in
+        # the same call). Clear rather than leak the id.
+        agent_tools.set_current_server(None)
 
 
 # ---------------------------------------------------------------------------

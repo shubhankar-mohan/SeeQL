@@ -25,7 +25,11 @@ def register(mcp, safety: MCPSafety) -> None:
         ),
     )
     def list_servers_tool() -> list[dict]:
-        return wrap_tool(safety, "seeql_list_servers", _list_servers_impl)()
+        return wrap_tool(
+            safety, "seeql_list_servers",
+            lambda: _list_servers_impl(safety.allowed_or_none()),
+            server_scoped=False, returns_list=True,
+        )()
 
     @mcp.tool(
         name="seeql_get_state_report",
@@ -48,16 +52,23 @@ def register(mcp, safety: MCPSafety) -> None:
 # Impls
 # ---------------------------------------------------------------------------
 
-def _list_servers_impl() -> list[dict]:
+def _list_servers_impl(allowed: list[str] | None = None) -> list[dict]:
+    """All monitored servers, or only those in `allowed` when given."""
     from storage.connection import get_mon_reader
+    where, params = "", ()
+    if allowed:
+        where = f"WHERE server_id IN ({','.join('?' * len(allowed))})"
+        params = tuple(allowed)
     with get_mon_reader() as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT server_id, display_name, environment, role, cluster_id,
                    host, port, is_active
             FROM servers
+            {where}
             ORDER BY server_id
-            """
+            """,
+            params,
         ).fetchall()
         return [dict(r) for r in rows]
 

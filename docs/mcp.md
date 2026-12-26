@@ -133,6 +133,19 @@ mcp:
     auth_token: "${SEEQL_MCP_TOKEN}"  # env-var-substituted; unset = no token
 ```
 
+### Server allowlist
+
+With `allowed_servers` set, every tool and resource checks the server it
+actually reads: an explicit `server` argument, otherwise the registry's
+default server (including tools that take no `server` argument, such as
+`seeql_get_query_history` or `seeql_get_lock_graph`), or the row's server
+for id-based tools (`seeql_get_incident`, `seeql_get_investigation`,
+`seeql_replay_incident`, `seeql_abort_investigation` and the matching
+resources). If the default server is not on the list, calls that rely on
+it are refused — pass `server` explicitly. `seeql_list_servers`,
+`seeql_list_incidents`, `seeql_list_investigations` and the `recent`
+resources only list allowed servers.
+
 ### Response size
 
 Every tool response is capped at `mcp.max_response_bytes` (default 64 KB of

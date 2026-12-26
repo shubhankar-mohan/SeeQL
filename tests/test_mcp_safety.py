@@ -32,10 +32,19 @@ class TestServerAllowlist:
         s = MCPSafety(allowed_servers=["a"])
         s.check_server("a")
 
-    def test_none_server_passes(self):
-        # None means "use registry default"; safety doesn't know the default.
+    def test_none_server_resolves_to_the_default_and_is_checked(self, monkeypatch):
+        # None means "use the registry default": that default is what the
+        # tool reads, so it is what gets checked (it used to pass unchecked).
+        import mcp_server.safety as safety_mod
         s = MCPSafety(allowed_servers=["a"])
-        s.check_server(None)
+        monkeypatch.setattr(safety_mod, "_default_server", lambda: "a")
+        assert s.resolve_server(None) == "a"
+        monkeypatch.setattr(safety_mod, "_default_server", lambda: "b")
+        with pytest.raises(ToolRejected):
+            s.check_server(None)
+
+    def test_no_allowlist_leaves_none_unresolved(self):
+        assert MCPSafety().resolve_server(None) is None
 
 
 class TestBudget:

@@ -48,7 +48,7 @@ def register(mcp, safety: MCPSafety) -> None:
     ) -> list[dict]:
         def _impl(server=server, limit=limit):
             return _list_unused_indexes_impl(server, limit)
-        return wrap_tool(safety, "seeql_list_unused_indexes", _impl)(
+        return wrap_tool(safety, "seeql_list_unused_indexes", _impl, returns_list=True)(
             server=server, limit=limit,
         )
 
@@ -66,7 +66,7 @@ def register(mcp, safety: MCPSafety) -> None:
     ) -> list[dict]:
         def _impl(server=server, limit=limit):
             return _list_redundant_indexes_impl(server, limit)
-        return wrap_tool(safety, "seeql_list_redundant_indexes", _impl)(
+        return wrap_tool(safety, "seeql_list_redundant_indexes", _impl, returns_list=True)(
             server=server, limit=limit,
         )
 
@@ -86,7 +86,7 @@ def register(mcp, safety: MCPSafety) -> None:
     ) -> list[dict]:
         def _impl(hours=hours, server=server, limit=limit):
             return _recent_ddl_impl(hours, server, limit)
-        return wrap_tool(safety, "seeql_get_recent_ddl_changes", _impl)(
+        return wrap_tool(safety, "seeql_get_recent_ddl_changes", _impl, returns_list=True)(
             hours=hours, server=server, limit=limit,
         )
 

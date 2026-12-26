@@ -37,7 +37,7 @@ def register(mcp, safety: MCPSafety) -> None:
     ) -> list[dict]:
         def _impl(metric=metric, server=server, limit=limit):
             return _top_queries_impl(metric, server, limit)
-        return wrap_tool(safety, "seeql_top_queries", _impl)(
+        return wrap_tool(safety, "seeql_top_queries", _impl, returns_list=True)(
             metric=metric, server=server, limit=limit,
         )
 
@@ -105,7 +105,7 @@ def register(mcp, safety: MCPSafety) -> None:
     def get_recent_analyses_tool(hours: int = 24, limit: int = 10) -> list[dict]:
         def _impl(hours=hours, limit=limit):
             return _recent_analyses_impl(hours, limit)
-        return wrap_tool(safety, "seeql_get_recent_analyses", _impl)(
+        return wrap_tool(safety, "seeql_get_recent_analyses", _impl, returns_list=True)(
             hours=hours, limit=limit,
         )
 

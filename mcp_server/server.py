@@ -64,7 +64,7 @@ def create_server(
     # Resources + prompts (MCP-5)
     from mcp_server import resources as _resources
     from mcp_server import prompts as _prompts
-    _resources.register(mcp)
+    _resources.register(mcp, safety)
     _prompts.register(mcp)
 
     return mcp

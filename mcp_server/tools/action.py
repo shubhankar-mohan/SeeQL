@@ -58,10 +58,10 @@ def register(mcp, safety: MCPSafety) -> None:
     )
     def abort_tool(id: int, reason: str = "mcp_abort") -> dict:
         def _impl(id=id, reason=reason):
-            return _abort_impl(id, reason)
-        return wrap_tool(safety, "seeql_abort_investigation", _impl)(
-            id=id, reason=reason,
-        )
+            return _abort_impl(id, reason, safety=safety)
+        return wrap_tool(
+            safety, "seeql_abort_investigation", _impl, server_scoped=False,
+        )(id=id, reason=reason)
 
     @mcp.tool(
         name="seeql_explain_query",
@@ -132,8 +132,17 @@ def _trigger_impl(
     }
 
 
-def _abort_impl(investigation_id: int, reason: str) -> dict:
+def _abort_impl(investigation_id: int, reason: str, safety=None) -> dict:
     from storage import writer
+    if safety is not None and safety.allowed_servers:
+        from storage.connection import get_mon_reader
+        with get_mon_reader() as conn:
+            row = conn.execute(
+                "SELECT server_id FROM investigations WHERE id = ?",
+                (investigation_id,),
+            ).fetchone()
+        if row is not None:
+            safety.require_allowed(row["server_id"])
     # Guarded update: only non-terminal rows are aborted, so a completed or
     # already-aborted investigation is never clobbered (rc == 0).
     rc = writer.abort_investigation(

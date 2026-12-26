@@ -31,8 +31,10 @@ def register(mcp, safety: MCPSafety) -> None:
     )
     def replay_incident_tool(id: int) -> dict:
         def _impl(id: int):
-            return _replay_incident_impl(id)
-        return wrap_tool(safety, "seeql_replay_incident", _impl)(id=id)
+            return _replay_incident_impl(id, safety=safety)
+        return wrap_tool(
+            safety, "seeql_replay_incident", _impl, server_scoped=False,
+        )(id=id)
 
     @mcp.tool(
         name="seeql_replay_window",
@@ -56,7 +58,11 @@ def register(mcp, safety: MCPSafety) -> None:
         )
 
 
-def _replay_incident_impl(incident_id: int, with_markdown: bool = False) -> dict:
+def _replay_incident_impl(
+    incident_id: int, with_markdown: bool = False, safety=None,
+) -> dict:
+    """Replay an incident window. With `safety`, raises ToolRejected before
+    any replay work when the incident's server is not allowed."""
     from storage.connection import get_mon_reader
     with get_mon_reader() as conn:
         row = conn.execute(
@@ -65,6 +71,8 @@ def _replay_incident_impl(incident_id: int, with_markdown: bool = False) -> dict
         ).fetchone()
         if row is None:
             return {"error": f"incident {incident_id} not found"}
+    if safety is not None:
+        safety.require_allowed(row["server_id"])
 
     return _invoke_replay(
         from_ts=row["start_time"],
