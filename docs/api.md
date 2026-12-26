@@ -78,6 +78,12 @@ Most query endpoints accept:
 - `schema=<name>&table=<name>` — filter (approximate for lock queries)
 - `limit=<n>` — row cap
 
+The `/api/v1/metrics/*` series return about 500 points each, whatever the
+window: a window with more snapshots is cut into 500 equal time buckets.
+QPS is the bucket's average, thread counts its peak, and cumulative
+counters (InnoDB metrics, the buffer pool hit ratio) and page counts its
+last snapshot; each point is labelled with the bucket's last snapshot time.
+
 ## Anomalies, incidents, alerts
 
 | Method | Path | Description |

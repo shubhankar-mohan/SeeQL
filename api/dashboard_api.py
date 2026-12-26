@@ -1,6 +1,9 @@
 """JSON API endpoints for dashboard charts and data tables."""
 
 import logging
+import math
+from datetime import datetime
+
 from fastapi import APIRouter, Query as QueryParam
 from api.digest_window import increases, latest_in_window, regressions, window_totals
 from api.query_helpers import parse_time_range, query_rows, query_single, resolve_server_id
@@ -146,6 +149,20 @@ def query_regressions(
 # Metrics (for charts)
 # ---------------------------------------------------------------------------
 
+# A chart gets about MAX_POINTS points per series: the window is cut into
+# that many equal time buckets in SQL, so a 30-day chart is no bigger than a
+# 1-day one. A window with fewer snapshots than buckets keeps every snapshot.
+MAX_POINTS = 500
+
+
+def _bucket(start: str, end: str) -> str:
+    """SQL expression numbering the MAX_POINTS time buckets of [start, end]
+    that snapshot_time falls in."""
+    span = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+    width = max(1, math.ceil(span / MAX_POINTS))
+    return f"CAST(strftime('%s', snapshot_time) AS INTEGER) / {width}"
+
+
 @router.get("/metrics/qps",
     summary="Queries per second time series",
     tags=["metrics"])
@@ -155,15 +172,17 @@ def metrics_qps(
     to_ts: str = QueryParam(default=None, alias="to"),
     server: str = QueryParam(default=None),
 ):
-    """Queries per second over time from global status deltas."""
+    """Queries per second over time from global status deltas: each point
+    is a time bucket's average rate, labelled with its last snapshot."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range, from_ts, to_ts)
     sql = f"""
-        SELECT snapshot_time, per_second as value
+        SELECT MAX(snapshot_time) AS snapshot_time, AVG(per_second) as value
         FROM global_status_snapshots
         WHERE variable_name = 'Queries'
           AND snapshot_time BETWEEN ? AND ?
           {_sf(server)}
+        GROUP BY {_bucket(start, end)}
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -183,16 +202,22 @@ def metrics_threads(
 
     Threads_running is the load-bearing metric during lock cascades; a spike
     in running without a matching spike in connected is a strong incident
-    signal. See Phase 2.11.3 in PLAN.md.
+    signal. See Phase 2.11.3 in PLAN.md. Each point is a time bucket's
+    peak, so a short spike survives a long range.
     """
     server = resolve_server_id(server)
     start, end = parse_time_range(range, from_ts, to_ts)
+    bucket = _bucket(start, end)
+    # Both series are labelled with the bucket's last snapshot of either
+    # variable, so they share the chart's time axis.
     sql = f"""
-        SELECT snapshot_time, variable_name, raw_value as value
+        SELECT MAX(MAX(snapshot_time)) OVER (PARTITION BY {bucket}) AS snapshot_time,
+               variable_name, MAX(raw_value) as value
         FROM global_status_snapshots
         WHERE variable_name IN ('Threads_running', 'Threads_connected')
           AND snapshot_time BETWEEN ? AND ?
           {_sf(server)}
+        GROUP BY {bucket}, variable_name
         ORDER BY snapshot_time ASC
     """
     rows = query_rows(sql, (start, end, *_sp(server)))
@@ -218,6 +243,8 @@ def metrics_buffer_pool(
     """
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
+    # One point per time bucket: its last snapshot (the bare reads/requests
+    # come from the row holding MAX(snapshot_time)).
     sql = f"""
         WITH bucketed AS (
             SELECT snapshot_time,
@@ -230,13 +257,18 @@ def metrics_buffer_pool(
               AND snapshot_time BETWEEN ? AND ?
               {_sf(server)}
             GROUP BY snapshot_time
+        ),
+        last_in_bucket AS (
+            SELECT MAX(snapshot_time) AS snapshot_time, reads, requests
+            FROM bucketed
+            WHERE reads IS NOT NULL AND requests IS NOT NULL
+            GROUP BY {_bucket(start, end)}
         )
         SELECT snapshot_time,
                CASE WHEN requests > 0
                     THEN 100.0 * (1.0 - (CAST(reads AS REAL) / requests))
                     ELSE NULL END AS hit_ratio
-        FROM bucketed
-        WHERE reads IS NOT NULL AND requests IS NOT NULL
+        FROM last_in_bucket
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -257,13 +289,20 @@ def metrics_buffer_pool_pages(
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
     # One point per snapshot: MySQL reports a row per buffer-pool instance.
+    # Then one per time bucket: its last snapshot (bare columns come from the
+    # row holding MAX(snapshot_time)).
     sql = f"""
-        SELECT snapshot_time, SUM(dirty_pages) AS dirty_pages,
-               SUM(free_buffers) AS free_buffers, SUM(database_pages) AS database_pages
-        FROM buffer_pool_snapshots
-        WHERE snapshot_time BETWEEN ? AND ?
-          {_sf(server)}
-        GROUP BY snapshot_time
+        WITH per_snapshot AS (
+            SELECT snapshot_time, SUM(dirty_pages) AS dirty_pages,
+                   SUM(free_buffers) AS free_buffers, SUM(database_pages) AS database_pages
+            FROM buffer_pool_snapshots
+            WHERE snapshot_time BETWEEN ? AND ?
+              {_sf(server)}
+            GROUP BY snapshot_time
+        )
+        SELECT MAX(snapshot_time) AS snapshot_time, dirty_pages, free_buffers, database_pages
+        FROM per_snapshot
+        GROUP BY {_bucket(start, end)}
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -275,17 +314,19 @@ def metrics_innodb(
     metrics: str = QueryParam(default="rows_read,rows_inserted"),
     server: str = QueryParam(default=None),
 ):
-    """InnoDB metric counters over time."""
+    """InnoDB metric counters over time: per metric, each time bucket's last
+    snapshot (the bare count_value comes from the row holding the MAX)."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
     metric_list = [m.strip() for m in metrics.split(",")]
     placeholders = ",".join("?" * len(metric_list))
     sql = f"""
-        SELECT snapshot_time, metric_name, count_value
+        SELECT MAX(snapshot_time) AS snapshot_time, metric_name, count_value
         FROM innodb_metric_snapshots
         WHERE metric_name IN ({placeholders})
           AND snapshot_time BETWEEN ? AND ?
           {_sf(server)}
+        GROUP BY metric_name, {_bucket(start, end)}
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (*metric_list, start, end, *_sp(server)))
