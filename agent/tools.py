@@ -366,12 +366,15 @@ TOOL_DEFINITIONS = [
         "name": "search_slow_log",
         "description": (
             "Search the slow query log for queries matching a keyword or table name. "
-            "Unlike query digests (which have parameterized ? placeholders), slow log "
-            "entries contain REAL SQL with actual values — useful for seeing exact "
-            "WHERE clause values, understanding query patterns, and identifying which "
-            "users/hosts generate problematic queries. Returns the slowest matching "
-            "entries from the last `hours` (default 24, at most 168) with timing, "
-            "user, host, and full SQL text."
+            "Unlike query digests, slow log entries are whole statements as the "
+            "application sent them — useful for seeing exact WHERE clauses, "
+            "understanding query patterns, and identifying which users/hosts "
+            "generate problematic queries. Literal values are masked as ? / '?' "
+            "unless agent.redact_sql_literals is off, and the keyword is matched "
+            "against that masked text: search for tables, columns or query "
+            "shape, not for values. Returns the slowest matching entries from "
+            "the last `hours` (default 24, at most 168) with timing, user, host, "
+            "and SQL text."
         ),
         "input_schema": {
             "type": "object",
@@ -1021,6 +1024,27 @@ def _tool_explain_query(input_data: dict) -> dict:
 
 # --- Slow log tool implementation ---
 
+# How many candidate rows one search_slow_log call reads and redacts at
+# most, slowest first (see _tool_search_slow_log).
+_SLOW_LOG_SCAN_ROWS = 2000
+# Characters redact_sql writes in place of a literal or comment ('?', /* ? */,
+# -- ?, # ?). A keyword without any of them that matches the redacted text
+# also matches the raw text, so a raw LIKE can prefilter the candidates.
+_REDACTION_MARKS = frozenset("'?/*+-#")
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _slow_log_prefilter(keyword: str) -> str | None:
+    """LIKE pattern that every row whose redacted text contains `keyword`
+    also matches on its raw text, or None when there is no such pattern
+    (the keyword contains a redaction mark, or is only whitespace, so it
+    could match text that exists only after redaction)."""
+    if not keyword.strip() or _REDACTION_MARKS.intersection(keyword):
+        return None
+    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 def _tool_search_slow_log(input_data: dict) -> dict:
     if not get_config().get("agent", {}).get("slow_log_tool_enabled", True):
         return {
@@ -1041,11 +1065,27 @@ def _tool_search_slow_log(input_data: dict) -> dict:
     hours = max(1, min(int(input_data.get("hours", 24)), 168))
     sid = _resolve_server_id()
 
+    # Match the keyword against the text the caller is shown, not the raw
+    # statement. Matching raw text and redacting only the output still told
+    # the caller whether a literal (an email, a phone number) appeared in
+    # the log: a yes/no oracle on the values redaction hides. Case is folded
+    # for ASCII only, like the SQL LIKE this replaces. At most
+    # _SLOW_LOG_SCAN_ROWS candidates are read and redacted, slowest first,
+    # so a search costs the same however the log is filled; no candidate
+    # count is reported, since that would be an oracle again.
+    needle = keyword.translate(_ASCII_FOLD)
+    rows = []
     with get_mon_reader() as conn:
-        rows = conn.execute(
+        cursor = conn.execute(
             Q.SEARCH_SLOW_LOG,
-            (sid, f"-{hours} hours", f"%{keyword}%", limit),
-        ).fetchall()
+            (sid, f"-{hours} hours", _slow_log_prefilter(keyword), _SLOW_LOG_SCAN_ROWS),
+        )
+        for r in cursor:
+            shown = maybe_redact(r["sql_text"]) if r["sql_text"] else None
+            if shown is not None and needle in shown.translate(_ASCII_FOLD):
+                rows.append((r, shown))
+                if len(rows) >= limit:
+                    break
 
     return {
         "match_count": len(rows),
@@ -1060,9 +1100,9 @@ def _tool_search_slow_log(input_data: dict) -> dict:
                 "lock_time_sec": r["lock_time_sec"],
                 "rows_sent": r["rows_sent"],
                 "rows_examined": r["rows_examined"],
-                "sql": maybe_redact(r["sql_text"])[:1000] if r["sql_text"] else None,
+                "sql": shown[:1000],
             }
-            for r in rows
+            for r, shown in rows
         ],
     }
 

@@ -84,7 +84,8 @@ def register(mcp, safety: MCPSafety) -> None:
             "values (strings, numbers) masked by default "
             "(agent.redact_sql_literals). Structure and keywords survive, "
             "so this still shows more shape than the digest-ified form, "
-            "just not raw parameter values."
+            "just not raw parameter values. The keyword is matched against "
+            "that masked text: search for tables, columns or query shape."
         ),
     )
     def search_slow_log_tool(keyword: str, limit: int = 10, hours: int = 24) -> dict:

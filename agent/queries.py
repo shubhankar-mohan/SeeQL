@@ -299,13 +299,18 @@ ORDER BY analyzed_at DESC
 LIMIT ?
 """
 
+# Candidate rows for search_slow_log, slowest first. The tool keeps only
+# rows whose REDACTED text contains the keyword (agent.tools), so this is a
+# prefilter: pass a LIKE pattern (backslash-escaped) to narrow the candidates
+# when every redacted match is also a raw match, or NULL to read the
+# slowest rows of the window. The last parameter bounds the scan.
 SEARCH_SLOW_LOG = """
 SELECT snapshot_time, user, host, query_time_sec, lock_time_sec,
        rows_sent, rows_examined, sql_text
 FROM slow_query_log
 WHERE server_id = ?
   AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
-  AND sql_text LIKE ?
+  AND (?3 IS NULL OR sql_text LIKE ?3 ESCAPE '\\')
 ORDER BY query_time_sec DESC
 LIMIT ?
 """

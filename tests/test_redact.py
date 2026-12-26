@@ -561,8 +561,11 @@ class TestRedactComments:
             "agent": {},
         }
         from agent import tools as agent_tools
-        result = agent_tools._tool_search_slow_log({"keyword": "example.com"})
+        # Searched by table name: the keyword is matched against the redacted
+        # text, so the email in the comment can no longer be searched for.
+        result = agent_tools._tool_search_slow_log({"keyword": "users"})
         assert result["entries"][0]["sql"] == "SELECT * FROM users WHERE id = ? /* ? */"
+        assert agent_tools._tool_search_slow_log({"keyword": "example.com"})["entries"] == []
 
     def test_live_processlist_masks_comment(self, monkeypatch):
         from agent import tools as agent_tools

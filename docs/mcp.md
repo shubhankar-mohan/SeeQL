@@ -188,7 +188,7 @@ Some tools are also bounded at the source:
 | `seeql_top_queries` | Top-N digests by total_time / avg / ratio / rows. |
 | `seeql_get_query_history` | Per-digest trend + latest cached EXPLAIN. |
 | `seeql_run_explain` | Cached EXPLAIN for a digest. |
-| `seeql_search_slow_log` | Keyword search in the slow query log over the last `hours` (default 24, max 168). |
+| `seeql_search_slow_log` | Keyword search in the slow query log over the last `hours` (default 24, max 168). The keyword is matched against the redacted text (`agent.redact_sql_literals`), so a literal value can't be searched for. |
 | `seeql_find_missing_index_candidates` | Missing-index correlator. |
 | `seeql_get_table_schema` | Cached DDL with live fallback. |
 | `seeql_list_unused_indexes` | Latest `sys.schema_unused_indexes` snapshot. |

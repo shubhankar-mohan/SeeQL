@@ -127,8 +127,9 @@ NOT a production problem. Never escalate tool failures to critical.
 - `get_table_schema(schema_name, table_name)` — CREATE TABLE DDL + indexes
 - `get_query_history(digest, days)` — performance trend over time
 - `get_lock_graph()` — recent lock wait snapshot (may be minutes old)
-- `search_slow_log(keyword, limit)` — search slow query log by table/keyword. Returns REAL SQL \
-  with actual values, plus user, host, timing. Use this to see exact WHERE clauses and who runs queries.
+- `search_slow_log(keyword, limit)` — search slow query log by table/keyword. Returns whole \
+  statements (literal values masked) plus user, host, timing. Use this to see exact WHERE clauses \
+  and who runs queries; the keyword matches the masked text, so search for names, not values.
 - `get_recent_analyses(hours, limit)` — your prior findings/recommendations
 
 **Live tools** (production MySQL — real-time, may fail under load):

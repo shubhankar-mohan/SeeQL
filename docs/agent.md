@@ -64,7 +64,7 @@ Eight tools defined in [`agent/tools.py`](../agent/tools.py):
 | `get_table_schema(schema, table)` | local snapshots | CREATE TABLE DDL + index definitions |
 | `get_query_history(digest, days)` | local snapshots | Daily avg-time trend over N days |
 | `get_lock_graph()` | local snapshots | Most recent lock-wait snapshot |
-| `search_slow_log(keyword, limit, hours)` | local snapshots | Search the Cloud Logging slow query log captures from the last `hours` (default 24, max 168) |
+| `search_slow_log(keyword, limit, hours)` | local snapshots | Search the Cloud Logging slow query log captures from the last `hours` (default 24, max 168). The keyword is matched against the redacted text, so it finds names and query shape, not literal values |
 | `get_live_processlist()` | live MySQL | Real-time active threads |
 | `get_live_locks()` | live MySQL | Real-time InnoDB lock waits |
 | `get_live_innodb_status()` | live MySQL | `SHOW ENGINE INNODB STATUS` |
