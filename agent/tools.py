@@ -42,15 +42,26 @@ def _valid_identifier(name: str) -> bool:
 
 
 def _reject_non_runnable_sql(sql_text: str) -> dict | None:
-    """Shared guard for explain_query and run_explain's live fallback.
+    """Shared guard for every path that sends statement text to prod
+    (explain_query and run_explain's live fallback).
 
-    Rejects text that looks like a normalized digest fingerprint (has `?`
-    placeholders) or a truncated sample (ellipsis) before it reaches
+    Rejects stacked statements: any `;` other than trailing ones. run_explain
+    sends the stored `query_sample_text` to prod and used to skip the check
+    explain_query had, so a stored `SELECT 1; SET GLOBAL ...` went out in one
+    execute(). The check ignores quoting on purpose: where a string literal
+    ends depends on the server's sql_mode (NO_BACKSLASH_ESCAPES), so a `;`
+    that looks quoted is not trusted either.
+
+    Also rejects text that looks like a normalized digest fingerprint (has
+    `?` placeholders) or a truncated sample (ellipsis) before it reaches
     production -- both are guaranteed to fail there. run_explain's live
     path falls back to `digest_text` when there's no captured
     `query_sample_text`, and used to send that fingerprint straight to prod
     (P1-15). Returns an error dict, or None if `sql_text` passes.
     """
+    if ";" in _re_ident.sub(r"[;\s]+$", "", sql_text):
+        return {"error": "Multiple statements not allowed — only a single "
+                         "SELECT/WITH statement can be EXPLAINed."}
     if "?" in sql_text:
         return {"error": "Query contains `?` placeholders — this looks like a "
                          "digest_text, which is not runnable. Use run_explain(digest) "
@@ -918,12 +929,10 @@ def _tool_explain_query(input_data: dict) -> dict:
     if not upper.startswith(("SELECT", "WITH")):
         return {"error": "Only SELECT and WITH (CTE) queries can be EXPLAINed"}
 
-    # Safety: reject if it contains multiple statements
-    if ";" in query.rstrip(";"):
-        return {"error": "Multiple statements not allowed"}
-
-    # Safety: digest_text is a normalized fingerprint with `?` and `…` markers
-    # and may be truncated — it is NOT runnable SQL. Never send it to prod.
+    # Safety: stacked statements (checked in the shared guard, which
+    # run_explain uses too). digest_text is a normalized fingerprint with `?`
+    # and `…` markers and may be truncated — it is NOT runnable SQL. Never
+    # send either to prod.
     non_runnable = _reject_non_runnable_sql(query)
     if non_runnable:
         return non_runnable
