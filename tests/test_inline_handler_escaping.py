@@ -10,6 +10,7 @@ now lives in an element's textContent, like the other copy buttons.
 
 import html
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -24,12 +25,15 @@ NAMES = ["o'brien_notes", "x',alert(document.cookie),'", "back`tick"]
 @pytest.fixture
 def client(mon_db):
     conn, db_path = mon_db
+    # One snapshot: the To-Do page reads only the rows at MAX(snapshot_time),
+    # so a per-row 'now' that crossed a millisecond dropped earlier tables.
+    snapshot = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")
     for name in NAMES:
         conn.execute(
             "INSERT INTO schema_snapshots (snapshot_time, server_id, table_schema, table_name, "
             "create_stmt, schema_hash, index_hash) VALUES "
-            "(strftime('%Y-%m-%dT%H:%M:%f','now'), 'default', 'crm', ?, 'CREATE TABLE t (a int)', 'h', 'i')",
-            (name,))
+            "(?, 'default', 'crm', ?, 'CREATE TABLE t (a int)', 'h', 'i')",
+            (snapshot, name))
     conn.commit()
     config_module._config = {"monitoring_db": {"path": str(db_path)}, "agent": {"enabled": False}}
     import config.server_registry as sr
