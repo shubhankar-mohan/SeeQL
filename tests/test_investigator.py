@@ -338,6 +338,11 @@ class TestDispatchChannelPayload:
     would turn a successful prompt injection into an exfiltration channel
     (RELEASE_AUDIT.md P2-3)."""
 
+    @pytest.fixture(autouse=True)
+    def alerting_on(self, mon_db_ctx):
+        """Findings go out only while alerting is on."""
+        config_module._config["alerting"]["enabled"] = True
+
     def test_outbound_message_excludes_root_cause_free_text(self, mon_db_ctx):
         conn, _ = mon_db_ctx
         TestPhase2()._seed_correlator_signal(conn)

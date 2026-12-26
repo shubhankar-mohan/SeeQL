@@ -194,6 +194,12 @@ incidents get their own Slack message; incident extensions do not.
 Incident messages, like rule alerts, are sent only while `alerting.enabled`
 is `true`.
 
+Webhook investigations (see [api.md](api.md#investigations)) send one
+message per investigation when it completes, whether that is after triage,
+after the LLM phase, or when Phase 3 sampling ends (the problem cleared or
+the time cap was reached). It goes to every enabled channel, again only
+while `alerting.enabled` is `true`. Aborted investigations send nothing.
+
 ### Generic webhook
 
 ```yaml
@@ -264,4 +270,5 @@ alerting:
 
 Collectors, anomaly detection, and incident windowing continue running
 — only the rule-firing / channel-fanout layer is skipped, including the
-Slack message for a new incident (the incident is still recorded).
+Slack message for a new incident (the incident is still recorded) and the
+message for a completed investigation (the investigation still runs).

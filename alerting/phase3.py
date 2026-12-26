@@ -604,6 +604,17 @@ def _terminate(
     except Exception as e:
         logger.debug(f"_terminate finding failed: {e}")
 
+    # This write closed the row, so this tick is the one completion that
+    # sends the findings (a Phase 1/2 completion would have closed it first).
+    if status == "completed":
+        try:
+            from alerting.investigator import dispatch_phase3_findings
+            digests = _suspect_digests(investigation_id)
+            dispatch_phase3_findings(investigation_id, note,
+                                     digest=digests[0] if digests else None)
+        except Exception as e:
+            logger.warning(f"phase 3 findings of {investigation_id} not sent: {e}")
+
 
 def _reschedule(investigation_id: int, delay_seconds: int) -> None:
     """Schedule the next phase3_sample on the existing APScheduler."""

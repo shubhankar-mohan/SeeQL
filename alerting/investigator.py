@@ -616,16 +616,44 @@ def _schedule_phase3(investigation_id: int) -> bool:
 # Finding dispatch — reuse existing alerting channel infrastructure
 # ---------------------------------------------------------------------------
 
+_PHASE3_ENDINGS = {"max_duration_reached": "time cap"}
+
+
+def dispatch_phase3_findings(investigation_id: int, note: str | None,
+                             digest: str | None = None) -> None:
+    """Send the findings of an investigation Phase 3 has just completed
+    (alerting/phase3.py calls this after its 'completed' write went through).
+    """
+    inv = _load_investigation(investigation_id)
+    alert = _load_alert_for(inv) if inv else None
+    if alert is None:
+        return
+    ending = _PHASE3_ENDINGS.get(note or "") or (
+        "cleared" if (note or "").startswith("cleared:") else "ended")
+    _dispatch_findings(
+        investigation_id, alert,
+        phase2={"confidence": inv.get("confidence"), "analysis_id": inv.get("analysis_id")},
+        digest=digest, phase3_end=ending,
+    )
+
+
 def _dispatch_findings(
     investigation_id: int,
     alert: InboundAlert,
     triage: dict | None = None,
     phase2: dict | None = None,
     triage_only: bool = False,
+    digest: str | None = None,
+    phase3_end: str | None = None,
 ) -> None:
     """
     Package findings as an `Alert` and send via the configured channels.
     Best-effort: channel failures must never prevent terminal transition.
+
+    Sent only while `alerting.enabled` is on (the master switch for every
+    outbound alert), and once per investigation: callers send only after
+    their own write closed the row (`_terminal()` / phase3's `_terminate()`
+    returned True), and a row closes once.
 
     SECURITY (P2-3): the outbound message is built from STRUCTURED fields
     ONLY — severity, alert type, server id, investigation id, confidence, the
@@ -646,6 +674,11 @@ def _dispatch_findings(
         logger.debug(f"dispatch: cannot import channel stack: {e}")
         return
 
+    alerting_cfg = get_config().get("alerting") or {}
+    if not alerting_cfg.get("enabled", False):
+        logger.debug(f"dispatch: alerting disabled, findings of #{investigation_id} not sent")
+        return
+
     sev = (phase2 or {}).get("severity") or alert.severity
 
     analysis_id = (phase2 or {}).get("analysis_id")
@@ -661,11 +694,13 @@ def _dispatch_findings(
     # data, not LLM free text, so it's safe in an allow-listed payload.
     correlation = (triage or {}).get("correlation")
     top_evidence = getattr(correlation, "top_evidence", None) if correlation is not None else None
-    digest_display = getattr(top_evidence, "digest", None) or "n/a"
+    digest = getattr(top_evidence, "digest", None) or digest
+    digest_display = digest or "n/a"
+    after = f" after sampling ({phase3_end})" if phase3_end else ""
 
     message = (
         f"[{sev}] {alert.alert_type} on {alert.server_id} — investigation "
-        f"#{investigation_id} complete (confidence {conf_display}). "
+        f"#{investigation_id} complete{after} (confidence {conf_display}). "
         f"Digest: {digest_display}. See dashboard/analysis #{analysis_id_display}."
     )
     context = {
@@ -676,8 +711,10 @@ def _dispatch_findings(
         "triage_only": triage_only,
         "confidence": confidence,
         "analysis_id": analysis_id,
-        "digest": top_evidence.digest if top_evidence is not None else None,
+        "digest": digest,
     }
+    if phase3_end:
+        context["phase3_end"] = phase3_end
 
     try:
         a = Alert(
@@ -691,7 +728,7 @@ def _dispatch_findings(
         return
 
     try:
-        channels = _build_channels(get_config().get("alerting", {}))
+        channels = _build_channels(alerting_cfg)
     except Exception as e:
         logger.debug(f"dispatch: _build_channels failed: {e}")
         return
