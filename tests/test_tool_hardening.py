@@ -134,16 +134,87 @@ class TestGetQueryHistoryClamp:
             f"QUERY_HISTORY must cap at 2000 rows, got {result['data_points']}"
         )
         returned = [r["snapshot_time"] for r in result["history"]]
-        # history is returned ascending: [-1] is newest, [0] is oldest.
-        assert returned[-1] == newest_ts, (
+        # history is returned newest first: [0] is newest, [-1] is oldest.
+        assert returned[0] == newest_ts, (
             "cap must KEEP the newest sample (incl. 'now') -- an ASC LIMIT "
-            f"would drop it. newest returned={returned[-1]} expected={newest_ts}"
+            f"would drop it. newest returned={returned[0]} expected={newest_ts}"
         )
-        assert returned[0] != oldest_ts, (
+        assert returned[-1] != oldest_ts, (
             "cap must DROP the window's oldest rows, not the newest -- "
             f"oldest returned should not be the window's oldest ({oldest_ts})"
         )
-        assert returned == sorted(returned), "history must still be ascending"
+        assert returned == sorted(returned, reverse=True), "history must be newest first"
+
+
+class TestQueryHistoryKeepsTheWindowEnd:
+    """execute_tool cuts every tool result at 16 KB. get_query_history
+    returned history oldest-first with latest_explain last, so for a digest
+    with ~100 rows in 7 days the cut removed the newest day and the EXPLAIN:
+    the model saw a window that ended a day early. Now a summary and
+    latest_explain come first and history is evenly downsampled, newest
+    first, so the cut can only remove the oldest points."""
+
+    def _seed(self, conn, n=108):
+        now = datetime.now(timezone.utc)
+        timestamps = [(now - timedelta(minutes=93 * i)).isoformat() for i in range(n)]
+        rows = [
+            (ts, "server_a", "0xHOT", "SELECT * FROM t WHERE x=?", None, "db",
+             1000 + i, 50.0 + i, 0.010 + (0.5 if i < 10 else 0.0), 0.9, 0.001,
+             123456789, 12345, 0)
+            for i, ts in enumerate(reversed(timestamps))
+        ]
+        conn.executemany(
+            """INSERT INTO query_digest_snapshots
+               (snapshot_time, server_id, digest, digest_text, query_sample_text, schema_name,
+                exec_count, total_time_sec, avg_time_sec, max_time_sec, min_time_sec,
+                rows_examined, rows_sent, rows_affected)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            rows,
+        )
+        explain = {"query_block": {"select_id": 1, "table": {
+            "table_name": "t", "access_type": "ALL", "rows_examined_per_scan": 1000000,
+            "attached_condition": "x = 1 " + "and y is not null " * 200}}}
+        conn.execute(
+            "INSERT INTO explain_captures (captured_at, server_id, digest, explain_json) "
+            "VALUES (?, 'server_a', '0xHOT', ?)",
+            (timestamps[0], json.dumps(explain)),
+        )
+        conn.commit()
+        return timestamps
+
+    def test_execute_tool_output_keeps_newest_rows_and_explain(self, mon_db):
+        conn, db_path = mon_db
+        timestamps = self._seed(conn)
+        with _config_for(db_path):
+            tools.set_current_server("server_a")
+            try:
+                out = tools.execute_tool("get_query_history", {"digest": "0xHOT", "days": 7})
+            finally:
+                tools.set_current_server(None)
+        assert timestamps[0] in out, "the newest snapshot must survive the 16 KB cut"
+        assert out.index('"summary"') < out.index('"latest_explain"') < out.index('"history"')
+        assert '"access_type": "ALL"' in out
+
+    def test_summary_and_downsampled_history(self, mon_db):
+        conn, db_path = mon_db
+        timestamps = self._seed(conn)
+        with _config_for(db_path):
+            tools.set_current_server("server_a")
+            try:
+                result = tools._tool_get_query_history({"digest": "0xHOT", "days": 7})
+            finally:
+                tools.set_current_server(None)
+        assert result["data_points"] == 108
+        summary = result["summary"]
+        assert summary["window_end"] == timestamps[0]
+        assert summary["window_start"] == timestamps[-1]
+        assert summary["avg_time_sec_last"] == pytest.approx(0.010)
+        assert summary["avg_time_sec_max"] == pytest.approx(0.510)
+        history = result["history"]
+        assert 0 < len(history) <= 60
+        assert result["history_points"] == len(history)
+        assert history[0]["snapshot_time"] == timestamps[0]
+        assert history[-1]["snapshot_time"] == timestamps[-1]
 
 
 # ---------------------------------------------------------------------------

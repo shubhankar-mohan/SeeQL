@@ -192,9 +192,11 @@ TOOL_DEFINITIONS = [
         "name": "get_query_history",
         "description": (
             "Get performance history for a query digest over time. Returns "
-            "avg_time_sec, exec_count, rows_examined trend data. Use this to "
-            "understand WHEN a query started degrading and correlate with "
-            "DDL changes or traffic patterns."
+            "a summary (window, first/last/min/max avg_time_sec, largest "
+            "increase), the latest cached EXPLAIN, and up to 60 evenly "
+            "spaced history points, newest first (avg_time_sec, exec_count, "
+            "rows_examined). Use this to understand WHEN a query started "
+            "degrading and correlate with DDL changes or traffic patterns."
         ),
         "input_schema": {
             "type": "object",
@@ -636,10 +638,58 @@ def _tool_get_query_history(input_data: dict) -> dict:
             except json.JSONDecodeError:
                 pass
 
+    # Key order matters: execute_tool cuts the serialized result at 16 KB,
+    # so the summary and latest EXPLAIN go first and history is newest
+    # first, evenly downsampled -- a cut can only drop the oldest points,
+    # never the window's end (which is what "when did it get slow?" needs).
+    shown = _downsample_evenly(history, _QUERY_HISTORY_MAX_POINTS)
     return {
         "data_points": len(history),
-        "history": history,
+        "summary": _query_history_summary(history),
         "latest_explain": explain,
+        "history_points": len(shown),
+        "history_order": "newest_first",
+        "history": list(reversed(shown)),
+    }
+
+
+# Points of per-digest history returned; the rest is summarized.
+_QUERY_HISTORY_MAX_POINTS = 60
+
+
+def _downsample_evenly(rows: list, cap: int) -> list:
+    """At most `cap` rows spread evenly over `rows`, keeping the first and
+    the last."""
+    if len(rows) <= cap:
+        return list(rows)
+    last = len(rows) - 1
+    return [rows[round(k * last / (cap - 1))] for k in range(cap)]
+
+
+def _query_history_summary(history: list[dict]) -> dict | None:
+    """Window bounds and the avg_time_sec trend over ALL rows (ascending),
+    including the step where avg_time_sec rose the most."""
+    if not history:
+        return None
+    avgs = [r.get("avg_time_sec") for r in history]
+    known = [a for a in avgs if a is not None]
+    jump = None
+    for prev, cur in zip(history, history[1:]):
+        a, b = prev.get("avg_time_sec"), cur.get("avg_time_sec")
+        if a is not None and b is not None and b > a and (jump is None or b - a > jump[0]):
+            jump = (b - a, prev, cur)
+    return {
+        "window_start": history[0].get("snapshot_time"),
+        "window_end": history[-1].get("snapshot_time"),
+        "avg_time_sec_first": avgs[0],
+        "avg_time_sec_last": avgs[-1],
+        "avg_time_sec_min": min(known) if known else None,
+        "avg_time_sec_max": max(known) if known else None,
+        "largest_increase": None if jump is None else {
+            "at": jump[2].get("snapshot_time"),
+            "from_avg_time_sec": jump[1].get("avg_time_sec"),
+            "to_avg_time_sec": jump[2].get("avg_time_sec"),
+        },
     }
 
 

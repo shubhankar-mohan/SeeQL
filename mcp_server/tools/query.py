@@ -45,9 +45,11 @@ def register(mcp, safety: MCPSafety) -> None:
         name="seeql_get_query_history",
         description=(
             "Per-digest performance trend — avg_time_sec, exec_count, "
-            "rows_examined over the last N days (default 7). Also returns "
-            "the latest cached EXPLAIN if one was captured. Use this to "
-            "answer 'when did this digest start getting slow?'."
+            "rows_examined over the last N days (default 7): a summary "
+            "(window, first/last/min/max avg_time_sec, largest increase), "
+            "the latest cached EXPLAIN if one was captured, and up to 60 "
+            "evenly spaced points, newest first. Use this to answer 'when "
+            "did this digest start getting slow?'."
         ),
     )
     def get_query_history_tool(digest: str, days: int = 7) -> dict:
