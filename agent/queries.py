@@ -226,12 +226,22 @@ ORDER BY captured_at DESC
 LIMIT 1
 """
 
+# The newest stored CREATE TABLE. Most rows carry none (it is stored when the
+# table changes and about once a week), so the newest row alone usually has
+# nothing; a table whose newest row is the 'dropped' marker has no DDL.
 SCHEMA_FOR_TABLE = """
-SELECT create_stmt
-FROM schema_snapshots
-WHERE table_schema = ? AND table_name = ?
-  AND server_id = ?
-ORDER BY snapshot_time DESC
+SELECT s.create_stmt
+FROM schema_snapshots s
+WHERE s.table_schema = ? AND s.table_name = ?
+  AND s.server_id = ?
+  AND s.create_stmt IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM schema_snapshots d
+      WHERE d.table_schema = s.table_schema AND d.table_name = s.table_name
+        AND d.server_id = s.server_id AND d.snapshot_time > s.snapshot_time
+        AND d.schema_hash = 'dropped'
+  )
+ORDER BY s.snapshot_time DESC
 LIMIT 1
 """
 

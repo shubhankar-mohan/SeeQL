@@ -390,6 +390,27 @@ def test_agent_table_schema_tool_uses_the_stored_ddl(api):
     assert "KEY `idx_a`" not in result["create_statement"]   # the DDL after the change
 
 
+
+def test_agent_table_schema_tool_uses_the_stored_ddl_after_a_heartbeat(api, mon):
+    """A heartbeat row carries no CREATE TABLE: the tool must still find the
+    one stored earlier instead of querying MySQL."""
+    from agent.tools import _tool_get_table_schema, set_current_server
+    mysql = FakeMySQL(n_tables=20)
+    collector = SchemaSnapshotCollector()
+    _quiet_day(collector, mysql)                              # 0 .. 5.5 h
+    _cycle(collector, mysql, T0 + timedelta(hours=6))         # heartbeat
+    newest = sqlite3.connect(str(mon)).execute(
+        "SELECT create_stmt FROM schema_snapshots WHERE table_name = 't02' "
+        "ORDER BY snapshot_time DESC LIMIT 1").fetchone()
+    assert newest[0] is None, "the newest row should be a heartbeat without DDL"
+    set_current_server(SID)
+    try:
+        result = _tool_get_table_schema({"schema_name": "shop", "table_name": "t02"})
+    finally:
+        set_current_server(None)
+    assert result.get("source") == "snapshot"
+    assert "CREATE TABLE" in result["create_statement"]
+
 # ---------------------------------------------------------------------------
 # unused / redundant index lists
 # ---------------------------------------------------------------------------
