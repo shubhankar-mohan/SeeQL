@@ -105,7 +105,7 @@ intervals:
   fast_loop: 30           # seconds — processlist, locks, transactions
   medium_loop: 300        # query digests, wait events, global status, InnoDB
   slow_loop: 1800         # schema fingerprints, index analysis, variables
-  retention_loop: 86400   # daily cleanup
+  retention_loop: 86400   # daily cleanup; first run retention.start_delay_seconds after start
 ```
 
 Env: `SEEQL_FAST_INTERVAL`, `SEEQL_MEDIUM_INTERVAL`, `SEEQL_SLOW_INTERVAL`.
@@ -163,9 +163,14 @@ completely unaffected — same queries as always.
 Global default + per-table overrides. The `max_size_mb` auto-shrink
 temporarily shortens retention if the DB exceeds the configured size.
 
+The job runs `start_delay_seconds` (default 300) after the process starts,
+then every `intervals.retention_loop`, so a restart does not postpone it by
+a day. Only one run is in progress at a time.
+
 ```yaml
 retention:
   days: 90                            # global default
+  start_delay_seconds: 300            # first run 5 min after start, then daily
   overrides:
     ddl_changes: 365                  # schema history is high-value, keep longer
     incident_windows: 365

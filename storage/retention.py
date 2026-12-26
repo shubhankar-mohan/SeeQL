@@ -13,6 +13,7 @@ file stops growing without being rewritten. See run_retention_cleanup().
 """
 
 import os
+import threading
 import time
 import logging
 from datetime import datetime, timedelta, timezone
@@ -82,6 +83,15 @@ DEFAULT_BATCH_ROWS = 10_000
 # lock immediately and collectors still starve.
 _BATCH_PAUSE_SEC = 0.05
 
+# Seconds from process start to the first run (``retention.start_delay_seconds``),
+# then every ``intervals.retention_loop``. A bare daily interval first ran a
+# full day after start, and every restart reset that clock.
+DEFAULT_START_DELAY_SEC = 300
+
+# Held for a whole run: a second run in this process skips instead of
+# deleting alongside the first.
+_run_lock = threading.Lock()
+
 
 def _retention_for(table: str, default_days: int) -> int:
     """Resolve retention for a table, applying per-table overrides first.
@@ -110,7 +120,7 @@ def _retention_for(table: str, default_days: int) -> int:
     return default_days
 
 
-_RETENTION_KEYS = {"days", "batch_rows", "overrides"}
+_RETENTION_KEYS = {"days", "batch_rows", "overrides", "start_delay_seconds"}
 
 
 def _warn_ignored_retention_keys(retention_cfg: dict) -> None:
@@ -134,6 +144,22 @@ def _get_db_path() -> Path:
     """Resolve the monitoring DB file path."""
     config = get_config()
     return Path(config.get("monitoring_db", {}).get("path", "data/mysql_monitor.db"))
+
+
+def retention_start_delay() -> float:
+    """Seconds from process start to the first run (``retention.start_delay_seconds``)."""
+    raw = get_config().get("retention", {}).get("start_delay_seconds", DEFAULT_START_DELAY_SEC)
+    try:
+        return max(0.0, float(raw))
+    except (TypeError, ValueError):
+        logger.warning("Invalid retention.start_delay_seconds %r; using %d",
+                       raw, DEFAULT_START_DELAY_SEC)
+        return DEFAULT_START_DELAY_SEC
+
+
+def retention_first_run_at() -> datetime:
+    """When the scheduler should run retention first: a few minutes from now."""
+    return datetime.now(timezone.utc) + timedelta(seconds=retention_start_delay())
 
 
 def _batch_rows() -> int:
@@ -295,9 +321,22 @@ def run_retention_cleanup() -> dict[str, int]:
     every writer for minutes, and with ``temp_store = MEMORY`` builds its copy
     in RAM. Freed pages are reused, so the file stops growing instead.
 
+    Only one run at a time: a call made while another is in progress logs
+    and returns an empty dict.
+
     Returns:
         Dict of table_name -> rows_deleted (-1 if that table's cleanup failed).
     """
+    if not _run_lock.acquire(blocking=False):
+        logger.warning("Retention cleanup already running; skipping this run")
+        return {}
+    try:
+        return _run_retention_cleanup()
+    finally:
+        _run_lock.release()
+
+
+def _run_retention_cleanup() -> dict[str, int]:
     config = get_config()
     retention_days = config.get("retention", {}).get("days", 90)
     _warn_ignored_retention_keys(config.get("retention", {}) or {})

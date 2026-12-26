@@ -72,6 +72,7 @@ slow_loop:
 retention:
   days: 90                      # Global default retention
   batch_rows: 10000             # Rows per committed DELETE batch; the writer lock is released between batches
+  start_delay_seconds: 300      # First run this long after start, then every intervals.retention_loop
   # Per-table days go under `overrides`, keyed by table name; anything else
   # under `retention:` is ignored (and logged). Example:
   # overrides:

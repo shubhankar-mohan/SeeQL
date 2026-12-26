@@ -33,7 +33,7 @@ from collectors.fast_loop import run_fast_loop
 from collectors.medium_loop import run_medium_loop
 from collectors.slow_loop import run_slow_loop
 from config import get_config, get_intervals
-from storage.retention import run_retention_cleanup
+from storage.retention import retention_first_run_at, run_retention_cleanup
 
 logger = logging.getLogger(__name__)
 
@@ -509,10 +509,18 @@ def create_scheduler() -> BackgroundScheduler:
         name="Slow Loop (schema snapshots, DDL detection, indexes, variables)",
     )
 
-    # Daily retention cleanup
+    # Retention: first run a few minutes after start (retention.start_delay_seconds),
+    # then daily. A bare interval trigger first fired a full day after start,
+    # and every restart reset that clock. No misfire grace: a first run delayed
+    # by a long startup or a busy pool still runs instead of waiting a day.
+    # max_instances=1 + coalesce: two runs never overlap.
     scheduler.add_job(
         _run_retention,
         trigger=IntervalTrigger(seconds=intervals.get("retention_loop", 86400)),
+        next_run_time=retention_first_run_at(),
+        misfire_grace_time=None,
+        max_instances=1,
+        coalesce=True,
         id="retention_loop",
         name="Retention Cleanup (delete old data)",
     )
