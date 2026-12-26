@@ -167,7 +167,7 @@ def _event(conn, detected_at, incident_id):
 def test_baseline_exclusion_still_covers_the_end_of_a_long_window(demo_db):  # noqa: F811
     """The lookup is now bounded to windows that started at most a day before
     the sample; a sample near the end of a maximal window is still excluded."""
-    from alerting.anomaly import _EXCLUDE_INCIDENTS
+    from alerting.anomaly import _IN_INCIDENT
     conn = _REAL_CONNECT(demo_db)
     conn.execute("DELETE FROM incident_windows")
     start = _ago_utc(hours=5)
@@ -179,8 +179,8 @@ def test_baseline_exclusion_still_covers_the_end_of_a_long_window(demo_db):  # n
         conn.execute("INSERT INTO global_status_snapshots (snapshot_time, server_id,"
                      " variable_name, raw_value) VALUES (?, ?, 'zz_probe', 1)", (ts, SERVER))
     sql = ("SELECT snapshot_time FROM global_status_snapshots WHERE variable_name = 'zz_probe'"
-           + _EXCLUDE_INCIDENTS.format(table="global_status_snapshots",
-                                       time_col="global_status_snapshots.snapshot_time"))
+           " AND NOT " + _IN_INCIDENT.format(table="global_status_snapshots",
+                                             time_col="global_status_snapshots.snapshot_time"))
     assert [r[0] for r in conn.execute(sql)] == [after]
 
 

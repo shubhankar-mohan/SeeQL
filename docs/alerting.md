@@ -147,14 +147,23 @@ that qualify for each matching weekday. `min_samples` ranges from 3 to 5
 depending on the metric (3 for most; `threads_connected`,
 `memory_utilization`, and `buffer_pool_hit_ratio` require 5) — until the
 preferred window holds at least that many samples, `compute_baseline()`
-falls back to the all-data baseline (every sample older than 10 minutes),
-so anomaly detection works from early on but off a coarser, non-seasonal
-band. In practice, sensitivity ramps up over roughly
+falls back to the all-data baseline (every sample of the last 28 days older
+than 10 minutes), so anomaly detection works from early on but off a
+coarser, non-seasonal band. In practice, sensitivity ramps up over roughly
 the first few weeks as same-weekday history builds and detection shifts
 onto the tighter weekly-seasonal baseline. (Metrics configured without a
 weekly pattern — e.g. `threads_connected`, `memory_utilization` — use a
 rolling 24-hour baseline as their primary window instead, with the same
 all-data fallback.)
+
+**Incident time in the baseline.** Samples inside a recorded incident
+window are left out of a baseline, so an ongoing incident does not raise
+the bar it is measured against. When incident windows cover more than half
+of a baseline's window, every sample is kept instead: incidents that
+frequent are what those hours normally look like, and leaving them out
+would keep only the quiet minority, a stddev that shrinks with each new
+incident until ordinary values read as anomalies. The all-data fallback
+follows the same rule.
 
 Tracked metrics (from `alerting/anomaly.py`):
 
