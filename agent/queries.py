@@ -10,7 +10,7 @@ The state builder passes server_id through all query calls.
 """
 
 from alerting.incidents import WINDOW_LOOKBACK
-from api.digest_window import increases
+from api.digest_window import increases, regressions
 
 # --- Current State (last N minutes) ---
 
@@ -137,36 +137,12 @@ WHERE q.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
   )
 """
 
-# recent_execs: executions in the last hour, from the increases of the
-# cumulative exec_count (api/digest_window.py), not a SUM of snapshots.
-QUERY_REGRESSIONS = """
-WITH recent AS (
-    SELECT digest, digest_text, schema_name,
-           AVG(avg_time_sec) as recent_avg,
-           COALESCE(SUM(d_exec_count), 0) as recent_execs
-    FROM (""" + increases(["exec_count"], "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')",
-                          where="AND server_id = ?", carry=["digest_text", "avg_time_sec"]) + """)
-    GROUP BY digest
-),
-baseline AS (
-    SELECT digest, AVG(avg_time_sec) as baseline_avg
-    FROM query_digest_snapshots
-    WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-      AND server_id = ?
-    GROUP BY +digest
-)
-SELECT r.digest, r.digest_text, r.schema_name,
-       r.recent_avg, b.baseline_avg,
-       r.recent_avg / NULLIF(b.baseline_avg, 0) as regression_factor,
-       r.recent_execs
-FROM recent r
-JOIN baseline b ON r.digest = b.digest
-WHERE b.baseline_avg > 0
-  AND r.recent_avg / b.baseline_avg >= ?
-  AND r.recent_avg >= ?
-ORDER BY regression_factor DESC
-LIMIT 20
-"""
+# Last hour vs the week before: each window's average is its increase in
+# total time over its increase in executions (api/digest_window.py), not an
+# average of the stored lifetime averages, which barely move. Parameters:
+# server_id, server_id (keeps the text row on that server), threshold,
+# min_recent_avg.
+QUERY_REGRESSIONS = regressions("AND server_id = ?", "AND l.server_id = ?")
 
 RECENT_DEADLOCKS = """
 SELECT snapshot_time, parsed_json
@@ -214,13 +190,16 @@ WHERE g.variable_name = 'Queries'
   )
 """
 
+# Daily average time from the day's counter increases (api/digest_window.py);
+# days with no measured executions are left out. Parameters: digest, server_id.
 QUERY_30D_TREND = """
-SELECT DATE(snapshot_time) as day, AVG(avg_time_sec) as daily_avg
-FROM query_digest_snapshots
-WHERE digest = ?
-  AND server_id = ?
-  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days')
+SELECT DATE(snapshot_time) as day,
+       SUM(d_total_time_sec) / SUM(d_exec_count) as daily_avg
+FROM (""" + increases(["exec_count", "total_time_sec"],
+                      "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days')",
+                      where="AND digest = ? AND +server_id = ?") + """)
 GROUP BY DATE(snapshot_time)
+HAVING SUM(d_exec_count) > 0
 ORDER BY day ASC
 """
 

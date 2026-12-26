@@ -105,28 +105,14 @@ def evaluate_query_regression(rule_config: dict, server_id: str = "default") -> 
     # 0.1ms -> 0.5ms, which is noise, not a regression worth paging anyone.
     min_recent_avg = rule_config.get("min_recent_avg_sec", 0.01)
 
+    # Last hour vs the week before, each average from the counters'
+    # increases (api/digest_window.py): the stored avg_time_sec is a lifetime
+    # average and hides a regression in a query with a long history.
+    from api.digest_window import regressions
     with get_mon_reader() as conn:
-        rows = conn.execute("""
-            WITH recent AS (
-                SELECT digest, digest_text, AVG(avg_time_sec) as recent_avg
-                FROM query_digest_snapshots
-                WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-                  AND server_id = ?
-                GROUP BY +digest
-            ),
-            baseline AS (
-                SELECT digest, AVG(avg_time_sec) as baseline_avg
-                FROM query_digest_snapshots
-                WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-                  AND server_id = ?
-                GROUP BY +digest
-            )
-            SELECT r.digest, r.digest_text, r.recent_avg, b.baseline_avg,
-                   r.recent_avg / NULLIF(b.baseline_avg, 0) as factor
-            FROM recent r JOIN baseline b ON r.digest = b.digest
-            WHERE b.baseline_avg > 0 AND r.recent_avg / b.baseline_avg >= ?
-              AND r.recent_avg >= ?
-            ORDER BY factor DESC LIMIT 5
+        rows = conn.execute(f"""
+            SELECT digest, digest_text, recent_avg, baseline_avg, regression_factor as factor
+            FROM ({regressions("AND server_id = ?", "AND l.server_id = ?", limit=5)})
         """, (server_id, server_id, threshold, min_recent_avg)).fetchall()
 
     if not rows:

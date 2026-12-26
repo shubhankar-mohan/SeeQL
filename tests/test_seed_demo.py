@@ -72,21 +72,15 @@ def test_queries_and_schema_populated(tmp_path):
     ).fetchone()
     assert scan is not None
 
-    # regression pair: some digest is >=3x slower in last hour vs 1h-7d baseline
-    rows = conn.execute(
-        """
-        WITH recent AS (
-          SELECT digest, AVG(avg_time_sec) a FROM query_digest_snapshots
-          WHERE snapshot_time >= datetime('now','-1 hour') GROUP BY digest),
-        baseline AS (
-          SELECT digest, AVG(avg_time_sec) a FROM query_digest_snapshots
-          WHERE snapshot_time BETWEEN datetime('now','-7 days') AND datetime('now','-1 hour')
-          GROUP BY digest)
-        SELECT r.digest FROM recent r JOIN baseline b ON r.digest=b.digest
-        WHERE b.a > 0 AND r.a / b.a >= 3.0
-        """
-    ).fetchall()
-    assert len(rows) >= 1
+    # regression: some digest is >=3x slower in the last hour than in the
+    # 1h-7d baseline, as the dashboard and agent measure it (from the
+    # increases of the cumulative counters)
+    from agent.queries import QUERY_REGRESSIONS
+    conn.row_factory = sqlite3.Row
+    sid = "grandline-prod"
+    rows = conn.execute(QUERY_REGRESSIONS, (sid, sid, 3.0, 0.01)).fetchall()
+    assert [r["digest"] for r in rows] == ["b5956bf0"]
+    assert 8 <= rows[0]["regression_factor"] <= 12
 
     # explain capture present for the scan digest
     assert conn.execute("SELECT COUNT(*) FROM explain_captures").fetchone()[0] >= 1

@@ -222,26 +222,32 @@ def _seed_queries_and_schema(conn: sqlite3.Connection) -> None:
     # into "recent" and out of the baseline — which would understate the
     # multiplier. Prior-date points differ in the date prefix, so the compare
     # resolves correctly and the regression shows a clean, stable ~10x.
-    for d_min in (1500, 1800, 2400, 2880, 4320, 5760, 10080 - 60):
+    # Counters are cumulative, as performance_schema reports them, and the
+    # regression compares each window's increases: a rare query (+10 runs
+    # between snapshots at 0.02 s) that turned hot and slow (~0.20 s a run)
+    # in the last hour, ending at the "now" row above (8201 runs).
+    for i, d_min in enumerate((10080 - 60, 5760, 4320, 2880, 2400, 1800, 1500)):
+        ex = 100 + 10 * i
         hist.append({
             "snapshot_time": ts(d_min), "server_id": SERVER_ID, "digest": reg,
             "digest_text": reg_sql, "query_sample_text": None, "schema_name": "grandline",
-            "exec_count": 8000, "total_time_sec": 160.0, "avg_time_sec": 0.02,
-            "max_time_sec": 0.3, "min_time_sec": 0.005, "rows_examined": 20_000_000,
-            "rows_sent": 8000, "rows_affected": 0, "tmp_tables": 1, "tmp_disk_tables": 0,
-            "full_joins": 0, "full_scans": 8000, "no_index_used": 8000,
+            "exec_count": ex, "total_time_sec": 0.02 * ex, "avg_time_sec": 0.02,
+            "max_time_sec": 0.3, "min_time_sec": 0.005, "rows_examined": 2450 * ex,
+            "rows_sent": ex, "rows_affected": 0, "tmp_tables": 1, "tmp_disk_tables": 0,
+            "full_joins": 0, "full_scans": ex, "no_index_used": ex,
             "no_good_index_used": 0, "sort_merge_passes": 0, "sum_errors": 0,
             "sum_warnings": 0, "first_seen": ts(60 * 24 * 30), "last_seen": ts(d_min),
         })
     # recent: slow (0.20s) within the last hour
-    for d_min in (5, 20, 45):
+    for d_min, ex in ((45, 2840), (20, 5520), (5, 7400)):
+        total = round(3.2 + (1640.2 - 3.2) * (ex - 160) / (8201 - 160), 2)
         hist.append({
             "snapshot_time": ts(d_min), "server_id": SERVER_ID, "digest": reg,
             "digest_text": reg_sql, "query_sample_text": None, "schema_name": "grandline",
-            "exec_count": 8201, "total_time_sec": 1640.2, "avg_time_sec": 0.20,
-            "max_time_sec": 1.5, "min_time_sec": 0.05, "rows_examined": 20_100_400,
-            "rows_sent": 8201, "rows_affected": 0, "tmp_tables": 1, "tmp_disk_tables": 1,
-            "full_joins": 0, "full_scans": 8201, "no_index_used": 8201,
+            "exec_count": ex, "total_time_sec": total, "avg_time_sec": round(total / ex, 4),
+            "max_time_sec": 1.5, "min_time_sec": 0.05, "rows_examined": 2451 * ex,
+            "rows_sent": ex, "rows_affected": 0, "tmp_tables": 1, "tmp_disk_tables": 1,
+            "full_joins": 0, "full_scans": ex, "no_index_used": ex,
             "no_good_index_used": 0, "sort_merge_passes": 3, "sum_errors": 0,
             "sum_warnings": 0, "first_seen": ts(60 * 24 * 30), "last_seen": ts(d_min),
         })

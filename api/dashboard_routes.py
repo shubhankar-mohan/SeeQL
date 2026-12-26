@@ -7,7 +7,9 @@ from fastapi.responses import HTMLResponse
 from api.query_helpers import (
     query_rows, query_single, resolve_server_id, get_all_servers_for_ui, has_query_data,
 )
-from api.digest_window import increases, latest_in_window, window_totals
+from api.digest_window import (
+    increases, latest_in_window, regressions as regressions_sql, window_totals,
+)
 from api.remediation import get_remediation
 from api.sql_display import display_explain, display_sql
 
@@ -202,25 +204,10 @@ def dashboard_queries(request: Request, range: str = "24h", sort: str = "total_t
         ORDER BY a.{sort_col} DESC, a.digest
     """, {"start": start, "end": end, "sid": sid, "limit": PAGE_SIZE, "offset": offset})
 
-    regressions = query_rows("""
-        WITH recent AS (
-            SELECT digest, AVG(avg_time_sec) as recent_avg
-            FROM query_digest_snapshots
-            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-              AND server_id = :sid
-            GROUP BY +digest
-        ),
-        baseline AS (
-            SELECT digest, AVG(avg_time_sec) as baseline_avg
-            FROM query_digest_snapshots
-            WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-              AND server_id = :sid
-            GROUP BY +digest
-        )
-        SELECT r.digest, r.recent_avg / NULLIF(b.baseline_avg, 0) as factor
-        FROM recent r JOIN baseline b ON r.digest = b.digest
-        WHERE b.baseline_avg > 0 AND r.recent_avg / b.baseline_avg >= 3.0
-          AND r.recent_avg >= 0.01
+    # Last hour vs the week before, from counter increases (api/digest_window.py).
+    regressions = query_rows(f"""
+        SELECT digest FROM ({regressions_sql(
+            "AND server_id = :sid", min_factor="3.0", min_recent_avg="0.01", limit=None)})
     """, {"sid": sid})
     regression_digests = {r["digest"] for r in regressions}
 
@@ -465,30 +452,13 @@ def dashboard_todo(request: Request, server: str = None):
     # =========================================================================
     diagnostic_items = []
 
-    # Query regressions with frequency
+    # Query regressions with frequency: last hour vs the week before, from
+    # counter increases (api/digest_window.py).
     regressions = query_rows(f"""
-        WITH recent AS (
-            SELECT digest, digest_text, schema_name,
-                   AVG(avg_time_sec) as recent_avg,
-                   COALESCE(SUM(d_exec_count), 0) as recent_execs
-            FROM ({increases(["exec_count"], _LAST_HOUR, where="AND server_id = :sid",
-                             carry=["digest_text", "avg_time_sec"])})
-            GROUP BY digest
-        ),
-        baseline AS (
-            SELECT digest, AVG(avg_time_sec) as baseline_avg
-            FROM query_digest_snapshots
-            WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-              AND server_id = :sid
-            GROUP BY +digest
-        )
-        SELECT r.digest, SUBSTR(r.digest_text, 1, 150) as digest_text,
-               r.recent_avg, b.baseline_avg, r.recent_execs,
-               r.recent_avg / NULLIF(b.baseline_avg, 0) as factor
-        FROM recent r JOIN baseline b ON r.digest = b.digest
-        WHERE b.baseline_avg > 0 AND r.recent_avg / b.baseline_avg >= 3.0
-          AND r.recent_avg >= 0.01
-        ORDER BY factor DESC LIMIT 10
+        SELECT digest, SUBSTR(digest_text, 1, 150) as digest_text,
+               recent_avg, baseline_avg, recent_execs, regression_factor as factor
+        FROM ({regressions_sql(
+            "AND server_id = :sid", min_factor="3.0", min_recent_avg="0.01", limit=10)})
     """, p)
     reg_rem = get_remediation("query_regression")
     for reg in regressions:

@@ -48,9 +48,12 @@ threads_running_spike:
 
 ### `query_regression` — warning
 
-**Triggers when:** any query digest's recent avg_time is `threshold` ×
-slower than its 7-day baseline avg_time, with minimum exec count to
-avoid noise on rare queries.
+**Triggers when:** any query digest's average time in the last hour is
+`threshold` × its average over the 7 days before, and at least
+`min_recent_avg_sec` (default 0.01 s). Each average is the window's
+increase in total time divided by its increase in executions, not the
+lifetime average MySQL reports, which barely moves for a query with a
+long history.
 
 ```yaml
 query_regression:

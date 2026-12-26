@@ -199,19 +199,23 @@ class TestStateBuilderGoldenRender:
         )
 
         # --- 6. Query regression: baseline 3 days ago (0.02s) -> recent
-        #        5 min ago (0.60s) = 30.0x slower. These two rows also feed
-        #        the (bonus, asserted below) "30-Day Trends" line since both
-        #        fall in the last 30 days on different calendar dates.
-        raw.execute(
-            """INSERT INTO query_digest_snapshots
-               (snapshot_time, server_id, digest, digest_text, schema_name,
-                exec_count, total_time_sec, avg_time_sec, max_time_sec,
-                rows_examined, rows_sent)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (_iso(now - timedelta(days=3)), "default", "0xREGRESSED0001",
-             "SELECT * FROM sessions WHERE token = ?", "shop",
-             50, 1.0, 0.02, 0.05, 500, 50),
-        )
+        #        5 min ago (0.60s) = 30.0x slower. Counters are cumulative:
+        #        the 4-day-old first snapshot only anchors the next one's
+        #        increase. These rows also feed the (bonus, asserted below)
+        #        "30-Day Trends" line since both increases fall in the last
+        #        30 days on different calendar dates.
+        for when, execs, total in ((now - timedelta(days=4), 1000, 20.0),
+                                   (now - timedelta(days=3), 1050, 21.0)):
+            raw.execute(
+                """INSERT INTO query_digest_snapshots
+                   (snapshot_time, server_id, digest, digest_text, schema_name,
+                    exec_count, total_time_sec, avg_time_sec, max_time_sec,
+                    rows_examined, rows_sent)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (_iso(when), "default", "0xREGRESSED0001",
+                 "SELECT * FROM sessions WHERE token = ?", "shop",
+                 execs, total, 0.02, 0.05, 500, 50),
+            )
         raw.execute(
             """INSERT INTO query_digest_snapshots
                (snapshot_time, server_id, digest, digest_text, schema_name,
@@ -220,7 +224,7 @@ class TestStateBuilderGoldenRender:
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (_iso(now - timedelta(minutes=5)), "default", "0xREGRESSED0001",
              "SELECT * FROM sessions WHERE token = ?", "shop",
-             80, 48.0, 0.60, 0.9, 800, 80),
+             1130, 69.0, 0.60, 0.9, 800, 80),
         )
 
         # --- 7. Incident window (unresolved, within the last 24h).

@@ -149,9 +149,10 @@ def test_frequency_is_hourly_increases(client, db):
 
 def _regressing(db):
     # Baseline (1h-7d ago) runs at 0.01 s; the last hour at 0.05 s.
-    _series(db, "reg", [(600, 1_000_000, 10_000.0, 0, 0, 0, 0)], avg=0.01)
-    _series(db, "reg", [(30, 1_000_100, 10_005.0, 0, 0, 0, 0),
-                        (10, 1_000_300, 10_015.0, 0, 0, 0, 0)], avg=0.05)
+    _series(db, "reg", [(600, 1_000_000, 10_000.0, 0, 0, 0, 0),
+                        (300, 1_000_100, 10_001.0, 0, 0, 0, 0),
+                        (30, 1_000_200, 10_006.0, 0, 0, 0, 0),
+                        (10, 1_000_400, 10_016.0, 0, 0, 0, 0)])
 
 
 def test_regression_api_recent_execs(client, db):

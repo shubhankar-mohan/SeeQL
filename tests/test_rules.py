@@ -41,22 +41,26 @@ def _fake_reader(conn):
     return reader
 
 
+def _seed_cumulative(conn, digest, digest_text, recent_avg, baseline_avg):
+    """Cumulative counters, as performance_schema reports them: 100
+    executions at `baseline_avg` between 4 and 3 days ago, then 100 at
+    `recent_avg` in the last hour (averages come from the increases)."""
+    for when, execs, total in (("-4 days", 1000, 1000 * baseline_avg),
+                               ("-3 days", 1100, 1100 * baseline_avg),
+                               ("-5 minutes", 1200, 1100 * baseline_avg + 100 * recent_avg)):
+        conn.execute(
+            """INSERT INTO query_digest_snapshots
+               (snapshot_time, server_id, digest, digest_text, exec_count, total_time_sec,
+                avg_time_sec)
+               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now',?), 'default', ?, ?, ?, ?, ?)""",
+            (when, digest, digest_text, execs, total, total / execs),
+        )
+
+
 def _seed_regression(db_path, digest_text):
     conn = sqlite3.connect(str(db_path))
-    # Recent (within 1h): high avg latency.
-    conn.execute(
-        """INSERT INTO query_digest_snapshots
-           (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-           VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-5 minutes'), 'default', '0xREG', ?, 100, 0.30)""",
-        (digest_text,),
-    )
-    # Baseline (3 days ago): low avg latency.
-    conn.execute(
-        """INSERT INTO query_digest_snapshots
-           (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-           VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-3 days'), 'default', '0xREG', ?, 50, 0.02)""",
-        (digest_text,),
-    )
+    # Baseline (3-4 days ago) at 0.02 s, the last hour at 0.30 s.
+    _seed_cumulative(conn, "0xREG", digest_text, recent_avg=0.30, baseline_avg=0.02)
     conn.commit()
     conn.close()
 
@@ -227,18 +231,7 @@ class TestQueryRegressionAbsoluteFloor:
         config_module._config = test_config
         conn = sqlite3.connect(str(db_path))
         conn.executescript(SCHEMA_SQL_PATH.read_text())
-        conn.execute(
-            """INSERT INTO query_digest_snapshots
-               (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-5 minutes'), 'default', ?, 'SELECT 1', 100, ?)""",
-            (digest, recent_avg),
-        )
-        conn.execute(
-            """INSERT INTO query_digest_snapshots
-               (snapshot_time, server_id, digest, digest_text, exec_count, avg_time_sec)
-               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-3 days'), 'default', ?, 'SELECT 1', 100, ?)""",
-            (digest, baseline_avg),
-        )
+        _seed_cumulative(conn, digest, "SELECT 1", recent_avg, baseline_avg)
         conn.commit()
         conn.close()
         from storage.connection import reset_connections

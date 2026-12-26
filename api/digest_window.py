@@ -119,3 +119,62 @@ def latest_in_window(digest: str, start: str, end: str | None = None,
     SELECT id FROM query_digest_snapshots
     WHERE digest = {digest} AND {window} {where}
     ORDER BY snapshot_time DESC LIMIT 1)"""
+
+
+# Regressions compare the last hour with the week before it.
+HOUR_AGO = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')"
+WEEK_AGO = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')"
+
+
+def recent_vs_baseline(where: str = "", recent: str = HOUR_AGO,
+                       baseline: str = WEEK_AGO) -> str:
+    """SELECT returning one row per digest with snapshots since `baseline`:
+    recent_avg / recent_execs over [recent, now] and baseline_avg /
+    baseline_execs over [baseline, recent), each average the increase in
+    total time over the increase in executions (NULL with no executions),
+    and last_id, the id of the digest's newest snapshot (for its text).
+
+    Not avg_time_sec: that column is the lifetime average, so averaging it
+    over a window barely moves for a digest with a long history. An increase
+    belongs to the window of the snapshot that measured it. `where` as for
+    increases()."""
+    r = f"snapshot_time >= {recent}"
+    return f"""
+SELECT digest,
+       SUM(CASE WHEN {r} THEN d_total_time_sec END)
+           / NULLIF(SUM(CASE WHEN {r} THEN d_exec_count END), 0) AS recent_avg,
+       COALESCE(SUM(CASE WHEN {r} THEN d_exec_count END), 0) AS recent_execs,
+       SUM(CASE WHEN NOT {r} THEN d_total_time_sec END)
+           / NULLIF(SUM(CASE WHEN NOT {r} THEN d_exec_count END), 0) AS baseline_avg,
+       COALESCE(SUM(CASE WHEN NOT {r} THEN d_exec_count END), 0) AS baseline_execs,
+       -- the bare id comes from the row holding the MAX
+       id AS last_id, MAX(snapshot_time) AS last_snapshot
+FROM ({increases(("exec_count", "total_time_sec"), baseline, where=where, carry=["id"])})
+GROUP BY digest
+"""
+
+
+def regressions(where: str = "", text_where: str = "", min_factor: str = "?",
+                min_recent_avg: str = "?", limit: int | None = 20) -> str:
+    """SELECT of digests whose last-hour average is at least `min_factor`
+    times the baseline's and at least `min_recent_avg` seconds (both SQL
+    expressions), slowest-growing first: digest, digest_text, schema_name
+    (from the newest snapshot), recent_avg, baseline_avg, regression_factor,
+    recent_execs, baseline_execs. `where` filters the snapshots read (as for
+    increases()); `text_where` is extra `AND ...` conditions on the newest
+    snapshot `l`. Positional parameters bind in that order: `where`,
+    `text_where`, `min_factor`, `min_recent_avg`."""
+    return f"""
+SELECT w.digest, l.digest_text, l.schema_name, w.recent_avg, w.baseline_avg,
+       w.recent_avg / w.baseline_avg AS regression_factor,
+       w.recent_execs, w.baseline_execs
+-- CROSS JOIN keeps w the outer loop: one rowid lookup per digest, never a
+-- walk of l through an index that `text_where` happens to match.
+FROM ({recent_vs_baseline(where)}) w
+CROSS JOIN query_digest_snapshots l ON l.id = w.last_id {text_where}
+WHERE w.baseline_avg > 0
+  AND w.recent_avg / w.baseline_avg >= {min_factor}
+  AND w.recent_avg >= {min_recent_avg}
+ORDER BY regression_factor DESC, w.digest
+{f"LIMIT {int(limit)}" if limit else ""}
+"""

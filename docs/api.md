@@ -61,7 +61,8 @@ Response:
 | `GET` | `/data/schema-changes` | DDL change history |
 | `GET` | `/data/global-status` | Latest global status deltas |
 | `GET` | `/api/v1/queries/top` | Top queries by total time |
-| `GET` | `/api/v1/queries/regressions` | Queries with recent regression factor > threshold |
+| `GET` | `/api/v1/queries/regressions` | Queries whose last-hour average time is `threshold` (default 3) times the 7-day baseline's |
+| `GET` | `/api/v1/queries/{digest}/trend` | Per snapshot: executions, time and rows since the previous snapshot, and their average time |
 | `GET` | `/api/v1/locks/history` | Lock waits over a time window, per `bucket=1m\|5m\|1h` (default `5m`) |
 | `GET` | `/api/v1/schema/table-sizes` | Table sizes + row counts |
 | `GET` | `/api/v1/schemas` | Distinct schemas + tables observed in digests / table-IO |

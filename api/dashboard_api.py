@@ -2,7 +2,7 @@
 
 import logging
 from fastapi import APIRouter, Query as QueryParam
-from api.digest_window import increases, latest_in_window, window_totals
+from api.digest_window import increases, latest_in_window, regressions, window_totals
 from api.query_helpers import parse_time_range, query_rows, query_single, resolve_server_id
 
 logger = logging.getLogger(__name__)
@@ -90,18 +90,23 @@ def query_trend(
     range: str = QueryParam(default="24h"),
     server: str = QueryParam(default=None),
 ):
-    """Latency trend for a specific query digest."""
+    """Latency trend for a specific query digest: per snapshot, the
+    executions, time and rows since the previous snapshot, and their
+    average time (not the stored lifetime average; api/digest_window.py)."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
+    counters = ["exec_count", "total_time_sec", "rows_examined", "rows_sent"]
     sql = f"""
-        SELECT snapshot_time, avg_time_sec, exec_count, total_time_sec,
-               rows_examined, rows_sent
-        FROM query_digest_snapshots
-        WHERE digest = ? AND snapshot_time BETWEEN ? AND ?
-          {_sf(server)}
+        SELECT snapshot_time,
+               SUM(d_total_time_sec) / NULLIF(SUM(d_exec_count), 0) AS avg_time_sec,
+               SUM(d_exec_count) AS exec_count, SUM(d_total_time_sec) AS total_time_sec,
+               SUM(d_rows_examined) AS rows_examined, SUM(d_rows_sent) AS rows_sent
+        FROM ({increases(counters, ":start", ":end",
+                         where="AND digest = :digest AND +server_id = :sid")})
+        GROUP BY snapshot_time
         ORDER BY snapshot_time ASC
     """
-    return query_rows(sql, (digest, start, end, *_sp(server)))
+    return query_rows(sql, {"digest": digest, "start": start, "end": end, "sid": server})
 
 
 @router.get("/queries/{digest}/explain")
@@ -122,46 +127,19 @@ def query_explain(digest: str, server: str = QueryParam(default=None)):
     return query_single(sql, (digest, *_sp(server)))
 
 
-_LAST_HOUR = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')"
-
-
 @router.get("/queries/regressions")
 def query_regressions(
     threshold: float = QueryParam(default=3.0),
     server: str = QueryParam(default=None),
 ):
-    """Queries with avg_time regression vs 7-day baseline."""
+    """Queries whose average time in the last hour is `threshold` times the
+    7-day baseline's, both from counter increases (api/digest_window.py)."""
     server = resolve_server_id(server)
-    sf = _sf(server)
     sql = f"""
-        WITH recent AS (
-            SELECT digest, digest_text, AVG(avg_time_sec) as recent_avg,
-                   COALESCE(SUM(d_exec_count), 0) as recent_execs
-            FROM ({increases(["exec_count"], _LAST_HOUR, where=sf,
-                             carry=["digest_text", "avg_time_sec"])})
-            GROUP BY digest
-        ),
-        baseline AS (
-            SELECT digest, AVG(avg_time_sec) as baseline_avg
-            FROM query_digest_snapshots
-            WHERE snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-              {sf}
-            GROUP BY +digest
-        )
-        SELECT r.digest, r.digest_text, r.recent_avg, b.baseline_avg,
-               r.recent_avg / NULLIF(b.baseline_avg, 0) as regression_factor,
-               r.recent_execs
-        FROM recent r
-        JOIN baseline b ON r.digest = b.digest
-        WHERE b.baseline_avg > 0
-          AND r.recent_avg / b.baseline_avg >= ?
-          AND r.recent_avg >= 0.01
-        ORDER BY regression_factor DESC
-        LIMIT 20
+        SELECT digest, digest_text, recent_avg, baseline_avg, regression_factor, recent_execs
+        FROM ({regressions("AND server_id = ?", min_factor="?", min_recent_avg="0.01")})
     """
-    # CTEs each need server_id param
-    params = (*_sp(server), *_sp(server), threshold)
-    return query_rows(sql, params)
+    return query_rows(sql, (server, threshold))
 
 
 # ---------------------------------------------------------------------------

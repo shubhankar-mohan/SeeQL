@@ -3,7 +3,7 @@
 import json
 import re
 import logging
-from api.digest_window import increases, latest_in_window, window_totals
+from api.digest_window import increases, latest_in_window, recent_vs_baseline, window_totals
 from api.query_helpers import query_rows, query_single
 
 logger = logging.getLogger(__name__)
@@ -277,24 +277,13 @@ def get_queries_to_optimize(server_id: str | None = None) -> list[dict]:
         if q["avg_time_sec"] and q["avg_time_sec"] > 1.0:
             recommendations.append(f"Avg {q['avg_time_sec']:.2f}s is slow — consider query rewrite or caching")
 
-        # Check regression
-        regression = query_single("""
-            WITH recent AS (
-                SELECT AVG(avg_time_sec) as recent_avg
-                FROM query_digest_snapshots
-                WHERE digest = ? AND +server_id = ?
-                  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-            ),
-            baseline AS (
-                SELECT AVG(avg_time_sec) as baseline_avg
-                FROM query_digest_snapshots
-                WHERE digest = ? AND +server_id = ? AND snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-            )
-            SELECT recent_avg, baseline_avg,
-                   recent_avg / NULLIF(baseline_avg, 0) as factor
-            FROM recent, baseline
+        # Check regression: last hour vs the week before, from counter
+        # increases (api/digest_window.py).
+        regression = query_single(f"""
+            SELECT recent_avg, baseline_avg, recent_avg / baseline_avg as factor
+            FROM ({recent_vs_baseline("AND digest = ? AND +server_id = ?")})
             WHERE baseline_avg > 0
-        """, (q["digest"], sid, q["digest"], sid))
+        """, (q["digest"], sid))
 
         if regression and regression.get("factor") and regression["factor"] >= 3.0:
             recommendations.append(
