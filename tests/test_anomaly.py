@@ -581,3 +581,42 @@ class TestLockFrequencyBucketsMatch:
         found = {a.metric: a for a in detect_anomalies()}
         assert "lock_frequency" in found, "30 lock waits in 5 min vs a normal 3 did not fire"
         assert found["lock_frequency"].severity == "critical"
+
+
+class TestStaleCurrentValueIgnored:
+    """The current value is the newest stored sample, with no age limit. When
+    every collector fails (server unreachable) the scheduler still runs the
+    anomaly pipeline, so a spike collected just before the outage was scored
+    again every cycle -- one fresh anomaly event per cycle for as long as
+    the outage lasted, extending or reopening incidents."""
+
+    def _age_current_rows(self, db_path, minutes):
+        conn = sqlite3.connect(str(db_path))
+        newest = conn.execute("SELECT MAX(snapshot_time) FROM global_status_snapshots").fetchone()[0]
+        old = (datetime.now(timezone.utc).replace(tzinfo=None)
+               - timedelta(minutes=minutes)).strftime("%Y-%m-%dT%H:%M:%S")
+        conn.execute("UPDATE global_status_snapshots SET snapshot_time = ? WHERE snapshot_time = ?",
+                     (old, newest))
+        conn.commit()
+        conn.close()
+        reset_connections()
+
+    def test_spike_older_than_two_cycles_is_not_scored(self, anomaly_db):
+        from alerting.anomaly import detect_anomalies
+        self._age_current_rows(anomaly_db, minutes=20)
+        metrics = {a.metric for a in detect_anomalies()}
+        assert "threads_running" not in metrics
+        assert "buffer_pool_hit_ratio" not in metrics
+
+    def test_spike_from_the_last_cycle_is_still_scored(self, anomaly_db):
+        from alerting.anomaly import detect_anomalies
+        self._age_current_rows(anomaly_db, minutes=4)
+        metrics = {a.metric for a in detect_anomalies()}
+        assert {"threads_running", "buffer_pool_hit_ratio"} <= metrics
+
+    def test_freshness_follows_a_slower_medium_loop(self, anomaly_db):
+        from alerting.anomaly import detect_anomalies
+        config_module._config["intervals"]["medium_loop"] = 900  # 15 min cycles
+        self._age_current_rows(anomaly_db, minutes=20)
+        metrics = {a.metric for a in detect_anomalies()}
+        assert "threads_running" in metrics

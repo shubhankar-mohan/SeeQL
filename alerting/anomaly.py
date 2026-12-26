@@ -237,7 +237,9 @@ _LOCK_BUCKET = (
 # deployment computes independent baselines per server. The `extra_where`
 # strings are used TWICE in the baseline templates (once in `sub`, once in
 # `avg_sub`), so any caller of compute_baseline passes (server_id, server_id).
-# current_query / baseline_query take a single (server_id,).
+# current_query / baseline_query take a single (server_id,). A current_query
+# that reads one sample also returns its `ts`, so compute_baseline can drop a
+# value too old to describe the server now (see _is_stale).
 #
 METRIC_CONFIGS = {
     "qps": {
@@ -246,7 +248,7 @@ METRIC_CONFIGS = {
         "value_col": "per_second",
         "extra_where": "AND server_id = ? AND variable_name = 'Queries' AND per_second IS NOT NULL",
         "current_query": """
-            SELECT per_second as val FROM global_status_snapshots
+            SELECT per_second as val, snapshot_time as ts FROM global_status_snapshots
             WHERE variable_name = 'Queries' AND per_second IS NOT NULL
               AND server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -263,7 +265,7 @@ METRIC_CONFIGS = {
         "value_col": "raw_value",
         "extra_where": "AND server_id = ? AND variable_name = 'Threads_running'",
         "current_query": """
-            SELECT raw_value as val FROM global_status_snapshots
+            SELECT raw_value as val, snapshot_time as ts FROM global_status_snapshots
             WHERE variable_name = 'Threads_running'
               AND server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -280,7 +282,7 @@ METRIC_CONFIGS = {
         "value_col": "raw_value",
         "extra_where": "AND server_id = ? AND variable_name = 'Threads_connected'",
         "current_query": """
-            SELECT raw_value as val FROM global_status_snapshots
+            SELECT raw_value as val, snapshot_time as ts FROM global_status_snapshots
             WHERE variable_name = 'Threads_connected'
               AND server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -297,7 +299,7 @@ METRIC_CONFIGS = {
         "value_col": "value",
         "extra_where": "AND server_id = ? AND metric_name = 'cpu_utilization'",
         "current_query": """
-            SELECT value as val FROM gcp_metric_snapshots
+            SELECT value as val, snapshot_time as ts FROM gcp_metric_snapshots
             WHERE metric_name = 'cpu_utilization'
               AND +server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -319,7 +321,7 @@ METRIC_CONFIGS = {
         "value_col": "value",
         "extra_where": "AND server_id = ? AND metric_name = 'memory_utilization'",
         "current_query": """
-            SELECT value as val FROM gcp_metric_snapshots
+            SELECT value as val, snapshot_time as ts FROM gcp_metric_snapshots
             WHERE metric_name = 'memory_utilization'
               AND +server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -417,7 +419,8 @@ METRIC_CONFIGS = {
         "current_query": """
             SELECT
                 1.0 - (CAST(reads.raw_value AS REAL) / NULLIF(requests.raw_value, 0))
-                AS val
+                AS val,
+                reads.snapshot_time AS ts
             FROM global_status_snapshots reads
             JOIN global_status_snapshots requests
               ON requests.snapshot_time = reads.snapshot_time
@@ -524,6 +527,37 @@ _REL_STDDEV_FLOOR = 0.05
 _BOUNDED_RATIO_METRICS = {"buffer_pool_hit_ratio", "cpu_utilization", "memory_utilization"}
 
 
+# A current value older than this many medium-loop cycles is ignored. Every
+# metric's current value is collected by the medium loop, so a fresh one is at
+# most one cycle old; an older one means collection stopped (server down,
+# collectors failing), and re-scoring the last spike every cycle would keep an
+# incident open for the whole outage.
+_FRESH_CYCLES = 2
+_MIN_FRESH_SECONDS = 600
+
+
+def _max_current_age_seconds() -> float:
+    try:
+        from config import get_config
+        medium = float((get_config().get("intervals") or {}).get("medium_loop", 300))
+    except Exception:
+        medium = 300.0
+    return max(_FRESH_CYCLES * medium, _MIN_FRESH_SECONDS)
+
+
+def _is_stale(ts) -> bool:
+    """True when sample timestamp `ts` is older than _max_current_age_seconds().
+    An unparseable timestamp counts as fresh: freshness must never hide data."""
+    try:
+        when = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return False
+    if when.tzinfo is not None:
+        when = when.astimezone(timezone.utc).replace(tzinfo=None)
+    age = datetime.now(timezone.utc).replace(tzinfo=None) - when
+    return age.total_seconds() > _max_current_age_seconds()
+
+
 def compute_baseline(
     metric_name: str,
     config: dict,
@@ -542,6 +576,8 @@ def compute_baseline(
             # Get current value (current_query has exactly one `?` for server_id)
             row = conn.execute(config["current_query"], (sid,)).fetchone()
             if not row or row["val"] is None:
+                return None
+            if "ts" in row.keys() and _is_stale(row["ts"]):
                 return None
             current = float(row["val"])
 
