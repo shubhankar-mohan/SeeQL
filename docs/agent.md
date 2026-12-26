@@ -16,6 +16,12 @@ credentials:
 | `gemini-*` | yes | Vertex AI (`google-genai`) |
 | `gemini-*` | no | **fails** — Gemini requires GCP |
 
+On both Claude backends the requests mark the tool definitions, the system
+prompt and the newest message for prompt caching (`cache_control`), so each
+later tool round reads the earlier prefix from the cache instead of paying
+full input price for it. Gemini and OpenAI cache repeated prefixes on their
+own.
+
 Set in `settings.local.yaml`:
 
 ```yaml

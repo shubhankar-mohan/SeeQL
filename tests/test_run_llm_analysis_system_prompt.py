@@ -71,6 +71,19 @@ def fake_anthropic(monkeypatch):
     return calls
 
 
+def _system_text(request) -> str:
+    """The system prompt of a recorded Claude request (sent as text blocks
+    carrying a cache marker)."""
+    return "".join(block["text"] for block in request["system"])
+
+
+def _first_user_text(request) -> str:
+    content = request["messages"][0]["content"]
+    if isinstance(content, str):
+        return content
+    return "".join(block["text"] for block in content)
+
+
 def _iso(minutes_ago: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
 
@@ -87,12 +100,12 @@ def test_custom_system_prompt_reaches_the_backend(llm_db, fake_anthropic):
         system_prompt=WEBHOOK_SYSTEM_PROMPT,
     )
     assert result["analysis_id"] is not None
-    assert fake_anthropic[0]["system"] == WEBHOOK_SYSTEM_PROMPT
+    assert _system_text(fake_anthropic[0]) == WEBHOOK_SYSTEM_PROMPT
 
 
 def test_default_system_prompt_is_the_per_server_prompt(llm_db, fake_anthropic):
     llm_agent.run_llm_analysis("routine", analysis_type="replay", server_id="default")
-    assert fake_anthropic[0]["system"] == llm_agent.build_system_prompt("default")
+    assert _system_text(fake_anthropic[0]) == llm_agent.build_system_prompt("default")
 
 
 def test_replay_runs_the_llm_with_the_replay_system_prompt(llm_db, fake_anthropic):
@@ -111,10 +124,10 @@ def test_replay_runs_the_llm_with_the_replay_system_prompt(llm_db, fake_anthropi
     result = run_replay(from_ts=_iso(10), to_ts=_iso(1), server_id="default")
 
     assert len(fake_anthropic) == 1
-    assert fake_anthropic[0]["system"] == REPLAY_SYSTEM_PROMPT
+    assert _system_text(fake_anthropic[0]) == REPLAY_SYSTEM_PROMPT
     assert result.analysis_md == FAKE_RESPONSE
     assert result.analysis_id is not None
-    assert "threads_running" in fake_anthropic[0]["messages"][0]["content"]
+    assert "threads_running" in _first_user_text(fake_anthropic[0])
 
 
 def test_replay_prompt_is_bounded_for_a_busy_window(llm_db, fake_anthropic):
@@ -176,5 +189,5 @@ def test_replay_prompt_is_bounded_for_a_busy_window(llm_db, fake_anthropic):
     assert "threads_running: 2000" in result.timeline_md
     assert "of 400 deadlocks" in result.timeline_md
     # And the prompt the LLM receives stays bounded.
-    prompt = fake_anthropic[0]["messages"][0]["content"]
+    prompt = _first_user_text(fake_anthropic[0])
     assert len(prompt) < 40_000, len(prompt)

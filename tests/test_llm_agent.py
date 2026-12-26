@@ -862,9 +862,10 @@ class TestClaudeLoop:
         assert fake_client.messages.create.call_count == 3
         finalize_kwargs = fake_client.messages.create.call_args_list[2].kwargs
         assert finalize_kwargs["tool_choice"] == {"type": "none"}
-        assert finalize_kwargs["messages"][-1] == {
-            "role": "user", "content": llm_agent._FINALIZE_NUDGE,
-        }
+        nudge = finalize_kwargs["messages"][-1]
+        assert nudge["role"] == "user"
+        # The newest message is sent as a text block carrying the cache marker.
+        assert [b["text"] for b in nudge["content"]] == [llm_agent._FINALIZE_NUDGE]
 
     def test_finalize_empty_text_returns_empty_not_stale(self, monkeypatch):
         """P1-5: an empty finalize response returns "" rather than falling
@@ -895,7 +896,8 @@ class TestClaudeLoop:
             system_prompt="CUSTOM VERSIONED PROMPT",
         )
         kwargs = fake_client.messages.create.call_args.kwargs
-        assert kwargs["system"] == "CUSTOM VERSIONED PROMPT"
+        # Sent as one cacheable text block.
+        assert [b["text"] for b in kwargs["system"]] == ["CUSTOM VERSIONED PROMPT"]
 
     def test_default_system_prompt_is_the_bare_constant(self):
         """Regression guard: omitting system_prompt must still behave like
@@ -906,7 +908,7 @@ class TestClaudeLoop:
             fake_client, "claude-x", max_tokens=100, max_rounds=3, user_msg="hi",
         )
         kwargs = fake_client.messages.create.call_args.kwargs
-        assert kwargs["system"] == llm_agent.SYSTEM_PROMPT
+        assert [b["text"] for b in kwargs["system"]] == [llm_agent.SYSTEM_PROMPT]
 
 
 class TestParseAndStoreEmptyText:

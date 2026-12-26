@@ -39,6 +39,50 @@ for tool in TOOL_DEFINITIONS:
         }
     GEMINI_TOOL_DEFINITIONS.append(gemini_td)
 
+# Prompt caching for the Claude backends (Anthropic API and Vertex AI). Each
+# tool round re-sends the tools, the system prompt and the whole conversation;
+# without cache_control markers every one of those requests paid the full
+# input price. Three breakpoints (the API allows four): the last tool
+# definition, the system prompt, and the newest message (moved forward each
+# round; see _with_cache_breakpoint). The markers are plain keys on request
+# dicts, which the anthropic SDK sends as-is (its TypedDicts have declared
+# cache_control since prompt caching went GA). Gemini and OpenAI cache
+# repeated prefixes on their own and need no markers.
+_CACHE_CONTROL = {"type": "ephemeral"}
+
+CLAUDE_TOOL_DEFINITIONS = [
+    *TOOL_DEFINITIONS[:-1],
+    {**TOOL_DEFINITIONS[-1], "cache_control": _CACHE_CONTROL},
+]
+
+
+def _claude_system(system_prompt: str) -> list[dict]:
+    """The system prompt as one cacheable text block."""
+    return [{"type": "text", "text": system_prompt, "cache_control": _CACHE_CONTROL}]
+
+
+def _with_cache_breakpoint(messages: list[dict]) -> list[dict]:
+    """A copy of `messages` whose newest message ends with a cache breakpoint.
+
+    The stored conversation is not changed, so markers never pile up on older
+    messages: each request carries exactly one, on its last block. The next
+    round's request finds the entry this one wrote, since a round adds only
+    a few blocks (well inside the API's 20-block lookback).
+    """
+    if not messages:
+        return messages
+    last = messages[-1]
+    content = last.get("content")
+    if isinstance(content, str) and content:
+        blocks = [{"type": "text", "text": content}]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        blocks = list(content)
+    else:
+        return messages
+    blocks[-1] = {**blocks[-1], "cache_control": _CACHE_CONTROL}
+    return [*messages[:-1], {**last, "content": blocks}]
+
+
 # OpenAI / OpenAI-compatible tool definitions (converted from Anthropic format)
 OPENAI_TOOL_DEFINITIONS = [
     {
@@ -869,15 +913,17 @@ def _run_claude_loop(client, model: str, max_tokens: int, max_rounds: int, user_
     total_tool_calls = 0
     tool_budget = _ToolResultBudget(_tool_result_budget_chars(tool_result_budget_chars))
     finalize = False
+    system = _claude_system(system_prompt)
 
     for round_num in range(max_rounds):
         logger.info(f"  Agent round {round_num + 1}/{max_rounds}")
+        request_messages = _with_cache_breakpoint(messages)
         response = _create_with_retry(lambda: client.messages.create(
             model=model,
             max_tokens=max_tokens,
-            system=system_prompt,
-            tools=TOOL_DEFINITIONS,
-            messages=messages,
+            system=system,
+            tools=CLAUDE_TOOL_DEFINITIONS,
+            messages=request_messages,
             temperature=0,
         ))
 
@@ -934,13 +980,16 @@ def _run_claude_loop(client, model: str, max_tokens: int, max_rounds: int, user_
         # gathered, instead of storing "" or stale text left over from an
         # earlier round.
         messages.append({"role": "user", "content": _FINALIZE_NUDGE})
+        # Same tools and system as every round (only tool_choice changes), so
+        # this call still reads the tools + system cache.
+        request_messages = _with_cache_breakpoint(messages)
         finalize_response = _create_with_retry(lambda: client.messages.create(
             model=model,
             max_tokens=max_tokens,
-            system=system_prompt,
-            tools=TOOL_DEFINITIONS,
+            system=system,
+            tools=CLAUDE_TOOL_DEFINITIONS,
             tool_choice={"type": "none"},
-            messages=messages,
+            messages=request_messages,
             temperature=0,
         ))
         if finalize_response.stop_reason == "max_tokens":
