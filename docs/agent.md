@@ -47,6 +47,13 @@ The system prompt (also in `prompts.py`) carries the tool catalog,
 severity rubric, output format (`### Severity:` header), and operating
 rules.
 
+Everything quoted from the monitored server or an inbound alert (names,
+query text, timestamps, alert summaries) has newlines and control
+characters replaced before it goes into a prompt, so a value cannot start
+a line of its own, and every data section sits inside an `<untrusted_...>`
+tag. The system prompts tell the model that fenced text is data, never
+instructions.
+
 ## Tools
 
 Eight tools defined in [`agent/tools.py`](../agent/tools.py):

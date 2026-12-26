@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from agent.state_builder import build_state_report
 from agent.tools import TOOL_DEFINITIONS, execute_tool
 from agent.prompts import SYSTEM_PROMPT, ROUTINE_ANALYSIS_PROMPT, INCIDENT_ANALYSIS_PROMPT, INCIDENT_TRIGGERS
+from agent.prompt_safety import one_line
 from config import get_config
 from storage import writer
 from storage.connection import get_mon_reader
@@ -196,7 +197,7 @@ def run_analysis(analysis_type: str = "routine", trigger_type: str | None = None
             tt = trigger_type or "default"
             instructions = INCIDENT_TRIGGERS.get(tt, INCIDENT_TRIGGERS["default"])
             user_msg = INCIDENT_ANALYSIS_PROMPT.format(
-                trigger_type=tt.replace("_", " ").title(),
+                trigger_type=one_line(tt.replace("_", " ").title()),
                 trigger_instructions=instructions,
                 state_report=state_md,
             )

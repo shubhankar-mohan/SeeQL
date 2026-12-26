@@ -411,7 +411,7 @@ def _phase2_fallback(
 def _build_phase2_prompt(
     alert: InboundAlert, triage: dict, budget: Budget
 ) -> str:
-    from agent.prompts import WEBHOOK_INVESTIGATION_PROMPT, INCIDENT_TRIGGERS
+    from agent.prompts import build_webhook_investigation_prompt, INCIDENT_TRIGGERS
 
     trigger_instructions = INCIDENT_TRIGGERS.get(
         alert.alert_type, INCIDENT_TRIGGERS.get("webhook_generic") or INCIDENT_TRIGGERS["default"]
@@ -420,7 +420,7 @@ def _build_phase2_prompt(
     correlation: MissingIndexCorrelation = triage["correlation"]
     correlation_md = correlation.to_markdown()
 
-    return WEBHOOK_INVESTIGATION_PROMPT.format(
+    return build_webhook_investigation_prompt(
         provider=alert.provider,
         alert_type=alert.alert_type,
         severity=alert.severity,

@@ -77,24 +77,29 @@ class MissingIndexCorrelation:
         return max(self.evidence, key=lambda e: (e.confidence, e.ratio))
 
     def to_markdown(self) -> str:
+        # Names and query text come from the monitored server and end up in
+        # the investigator prompt: one_line keeps a name holding a newline
+        # from starting a line of its own.
+        from agent.prompt_safety import one_line as _t
+
         if not self.evidence:
             return "_No missing-index signals correlated for this window._"
 
         lines = [
             "**Missing-index evidence** "
-            f"(window {self.window_start} → {self.window_end}, server `{self.server_id}`)",
+            f"(window {_t(self.window_start)} → {_t(self.window_end)}, server `{_t(self.server_id)}`)",
             "",
         ]
         for e in self.evidence:
             header = (
-                f"- `{e.digest}`"
-                + (f" on `{e.schema_name}.{e.table_name}`" if e.table_name else "")
+                f"- `{_t(e.digest)}`"
+                + (f" on `{_t(e.schema_name)}.{_t(e.table_name)}`" if e.table_name else "")
                 + f" — ratio {e.ratio:.0f}x"
                 + (f", confidence {e.confidence:.2f}" if e.confidence else "")
             )
             lines.append(header)
             if e.digest_text:
-                snippet = e.digest_text.strip().replace("\n", " ")
+                snippet = _t(e.digest_text.strip())
                 if len(snippet) > 140:
                     snippet = snippet[:140] + "…"
                 lines.append(f"    - Query: `{snippet}`")
@@ -103,28 +108,28 @@ class MissingIndexCorrelation:
                 f"full_scans={e.full_scans} no_index_used={e.no_index_used}"
             )
             if e.explain_summary:
-                lines.append(f"    - EXPLAIN: {e.explain_summary}")
+                lines.append(f"    - EXPLAIN: {_t(e.explain_summary)}")
             if e.dropped_index_hint:
                 lines.append(
-                    f"    - ⚠ Recently dropped index: `{e.dropped_index_hint}`"
+                    f"    - ⚠ Recently dropped index: `{_t(e.dropped_index_hint)}`"
                 )
             if e.recent_ddl:
-                types = ", ".join({d.get("change_type") or "?" for d in e.recent_ddl})
+                types = ", ".join({_t(d.get("change_type") or "?") for d in e.recent_ddl})
                 lines.append(f"    - Recent DDL ({types}) on this table")
             if e.unused_indexes:
-                names = ", ".join(u.get("index_name") or "?" for u in e.unused_indexes)
+                names = ", ".join(_t(u.get("index_name") or "?") for u in e.unused_indexes)
                 lines.append(f"    - Pre-existing unused indexes on table: {names}")
             if e.redundant_indexes:
                 names = ", ".join(
-                    r.get("redundant_index_name") or "?" for r in e.redundant_indexes
+                    _t(r.get("redundant_index_name") or "?") for r in e.redundant_indexes
                 )
                 lines.append(f"    - Redundant indexes on table: {names}")
             if e.recommended_index:
-                lines.append(f"    - Suggested: `{e.recommended_index}`")
+                lines.append(f"    - Suggested: `{_t(e.recommended_index)}`")
             if e.cleanup_ddl:
                 lines.append("    - Index cleanup (separate from the fix):")
                 for ddl in e.cleanup_ddl:
-                    lines.append(f"        - `{ddl}`")
+                    lines.append(f"        - `{_t(ddl)}`")
         return "\n".join(lines)
 
     def to_dict(self) -> dict:
