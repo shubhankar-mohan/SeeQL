@@ -7,6 +7,7 @@ alert storms.
 
 import json
 import logging
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -40,6 +41,9 @@ class _PendingDelivery:
 
 # {scoped rule key: pending delivery}; a re-fire replaces the entry.
 _pending: dict[str, _PendingDelivery] = {}
+# The fast and medium jobs can evaluate at the same time; only one of them
+# works through the retries, so an alert is never re-sent twice at once.
+_retry_lock = threading.Lock()
 
 
 def _utcnow() -> datetime:
@@ -231,6 +235,15 @@ def _retry_deliveries(channels: dict[str, AlertChannel]) -> None:
     """Re-send pending alerts whose backoff has elapsed to the channels that
     failed. On success mark the stored row delivered; give up after
     len(_RETRY_BACKOFF_MINUTES) retries."""
+    if not _retry_lock.acquire(blocking=False):
+        return
+    try:
+        _retry_due(channels)
+    finally:
+        _retry_lock.release()
+
+
+def _retry_due(channels: dict[str, AlertChannel]) -> None:
     now = _utcnow()
     for key, pending in list(_pending.items()):
         if pending.next_at > now:
@@ -250,16 +263,22 @@ def _retry_deliveries(channels: dict[str, AlertChannel]) -> None:
             _mark_delivered(pending.row_id)
         pending.attempts += 1
         if not still_failing:
-            del _pending[key]
+            _drop_pending(key, pending)
         elif pending.attempts >= len(_RETRY_BACKOFF_MINUTES):
             logger.warning(
                 f"Giving up delivering {pending.alert.rule_name} (fired {pending.alert.fired_at}) "
                 f"to {still_failing} after {pending.attempts} retries"
             )
-            del _pending[key]
+            _drop_pending(key, pending)
         else:
             pending.channels = still_failing
             pending.next_at = now + timedelta(minutes=_RETRY_BACKOFF_MINUTES[pending.attempts])
+
+
+def _drop_pending(key: str, pending: _PendingDelivery) -> None:
+    """Remove `pending` unless a re-fire has already replaced it."""
+    if _pending.get(key) is pending:
+        _pending.pop(key, None)
 
 
 def _mark_delivered(row_id: int | None) -> None:

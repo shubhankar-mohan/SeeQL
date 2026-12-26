@@ -376,6 +376,24 @@ class TestDeliveryRetry(_EngineTestBase):
         finally:
             self._teardown()
 
+    def test_concurrent_evaluation_does_not_resend(self, tmp_path, test_config, monkeypatch):
+        """The fast and medium jobs can evaluate at the same moment; only one
+        of them may work through the retries."""
+        self._setup(tmp_path, test_config, rule_channels=["slack"])
+        try:
+            calls = []
+            monkeypatch.setattr("alerting.channels.SlackChannel.send",
+                                lambda self, alert: calls.append(alert) and False)
+            self.engine.evaluate()
+            self._advance(monkeypatch, 2)
+            with self.engine._retry_lock:  # the other job is mid-retry
+                self.engine.evaluate()
+            assert len(calls) == 1
+            self.engine.evaluate()
+            assert len(calls) == 2
+        finally:
+            self._teardown()
+
 
 class TestRulesRunOnTheirLoop(_EngineTestBase):
     """evaluate(loop_name) ignored loop_name, so every rule ran after every
