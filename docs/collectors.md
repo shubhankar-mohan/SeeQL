@@ -54,21 +54,23 @@ Schema + index analysis — rare events, heavy queries.
 ## Retention loop — daily
 
 Not a collector — a maintenance job. Deletes rows older than
-`retention.days` (default 90) per-table, respecting overrides:
+`retention.days` (default 90) from every table. A few event tables keep
+their own built-in period instead:
 
-| Table | Default retention |
+| Table | Built-in retention |
 |-------|-------------------|
-| `incident_windows` | 365 d |
-| `ddl_changes` | 365 d |
-| `schema_snapshots` | 180 d |
+| `incident_windows`, `ddl_changes` | 365 d |
+| `agent_analyses`, `alert_history`, `inbound_alerts`, `investigations`, `investigation_findings` | 180 d |
 | `anomaly_events` | 90 d |
-| `agent_analyses` | 90 d |
-| `lock_wait_snapshots` | 30 d |
-| `processlist_snapshots` | 7 d |
+| `investigation_samples` | 30 d |
 
-Auto-shrink: when the DB exceeds `monitoring_db.max_size_mb`
-(default 5 GB), retention temporarily tightens table-by-table from
-highest-volume to lowest until size is under the limit.
+Any table can get its own period under `retention.overrides` (for
+example `processlist_snapshots: 7`); an override wins over both.
+
+Auto-shrink: when live data exceeds `monitoring_db.max_size_mb`
+(default 5 GB), the run halves `retention.days` and deletes again, round
+by round down to 1 day, until the data fits. Tables with a built-in or
+overridden period keep it.
 
 ## Permissions
 
