@@ -187,6 +187,14 @@ per provider, checked after it, so unsigned floods can't use up the
 provider's budget. `0` turns a limit off; a missing, negative or
 non-numeric value means the default.
 
+The buckets live in the API process's memory, so the limits are per
+process: `seeql serve` runs one, but behind several uvicorn workers (or
+several API processes) each keeps its own buckets and N workers let
+through N times the configured rate. Dedup and the per-server cap are read
+from the monitoring database and hold across processes, except that each
+is a check followed by an insert: the same alert, or alerts for the same
+server, arriving at the same moment on different workers can each pass.
+
 ### `GET /api/v1/investigations/recent`
 
 Query params: `limit` (default 10, max 50), `status`, `server`.

@@ -13,6 +13,8 @@ POST /webhooks/{provider}
 
 Rate-limiting is a process-local token bucket per provider (good enough for
 a single-replica API; callers already have their own rate-limits upstream).
+Several workers each keep their own buckets, multiplying the limit; see
+docs/api.md.
 """
 
 import json
