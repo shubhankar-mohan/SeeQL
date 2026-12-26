@@ -26,16 +26,34 @@ medium loop  ──►  anomaly_detection  ──►  anomaly_events table
    - Anomalies within `incident_gap_minutes` (default 15) of the last
      event extend an open window.
    - Gaps larger than that start a new window.
+   - An event only joins a window whose span, widened by the gap on both
+     sides, contains it; a late or backdated event from long before a
+     window's start forms its own window.
    - Windows longer than `incident_max_duration_minutes` (default 120,
      at most 1440) are force-closed to prevent runaway.
-4. New incidents notify Slack; extensions do not.
+4. New incidents notify Slack and trigger one LLM incident analysis (when
+   `agent.enabled`); extensions do not. Neither do **continuations**: a
+   window that opens within `incident_resolve_quiet_minutes` (default 30,
+   or the gap if larger) after another window on the same server that
+   shares a metric is the same condition coming back, after a max-duration
+   split or a flap. It is recorded, linked to the earlier window's analysis
+   if there is one, and logged, but not announced or analyzed again.
+5. Incident analyses are also capped per server: at most one per
+   `agent.incident_analysis_cooldown_minutes` (default 60, `0` = no cap).
+   When several incidents open in one cycle only the newest is analyzed.
+   Skipped incidents stay `detected` and still appear in the routine
+   analysis's "Recent incidents" block.
+6. Windows quiet for `incident_resolve_quiet_minutes` are marked `resolved`.
 
-Tuning lives in `alerting`:
+Tuning:
 
 ```yaml
 alerting:
   incident_gap_minutes: 15
   incident_max_duration_minutes: 120
+  incident_resolve_quiet_minutes: 30
+agent:
+  incident_analysis_cooldown_minutes: 60
 ```
 
 ## Data model

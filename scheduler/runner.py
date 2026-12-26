@@ -360,8 +360,64 @@ def _derive_trigger_type(incident_id: int) -> str:
     return _METRIC_TO_TRIGGER_TYPE.get(metric, "default")
 
 
+DEFAULT_INCIDENT_ANALYSIS_COOLDOWN_MINUTES = 60
+
+
+def _last_incident_analysis_within(server_id: str, minutes: int) -> str | None:
+    """analyzed_at of this server's newest incident analysis in the last
+    `minutes`, or None. Read from agent_analyses (not kept in memory) so the
+    cooldown survives a restart; bounded by the (server_id, analyzed_at)
+    index to the cooldown window."""
+    from datetime import datetime, timedelta, timezone
+
+    from storage.connection import get_mon_reader
+    since = (datetime.now(timezone.utc).replace(tzinfo=None)
+             - timedelta(minutes=minutes)).isoformat()
+    with get_mon_reader() as conn:
+        row = conn.execute(
+            "SELECT MAX(analyzed_at) AS last FROM agent_analyses "
+            "WHERE server_id = ? AND analyzed_at >= ? AND analysis_type = 'incident'",
+            (server_id, since),
+        ).fetchone()
+    return row["last"] if row else None
+
+
+def _incidents_to_analyze(server_id: str, incident_ids: list[int]) -> list[int]:
+    """Apply `agent.incident_analysis_cooldown_minutes` (default 60, 0 = off):
+    at most one incident analysis per server per cooldown. Within one call
+    only the newest incident is analyzed — the analysis reads the server's
+    current state, so it describes the newest one best. Skipped incidents
+    stay 'detected' and still appear in the routine analysis's state report."""
+    cooldown = int(
+        get_config().get("agent", {}).get(
+            "incident_analysis_cooldown_minutes", DEFAULT_INCIDENT_ANALYSIS_COOLDOWN_MINUTES
+        ) or 0
+    )
+    if cooldown <= 0 or not incident_ids:
+        return incident_ids
+    try:
+        last = _last_incident_analysis_within(server_id, cooldown)
+    except Exception as e:
+        logger.debug(f"Incident-analysis cooldown lookup failed for {server_id}: {e}")
+        last = None
+    if last:
+        logger.info(
+            f"Skipping incident analysis for {incident_ids} on {server_id}: last incident "
+            f"analysis at {last}, within agent.incident_analysis_cooldown_minutes={cooldown}"
+        )
+        return []
+    if len(incident_ids) > 1:
+        logger.info(
+            f"Analyzing only incident {incident_ids[-1]} of {incident_ids} on {server_id} "
+            f"(agent.incident_analysis_cooldown_minutes={cooldown})"
+        )
+    return incident_ids[-1:]
+
+
 def _trigger_incident_analyses(server_id: str, incident_ids: list[int]):
-    """Fire an LLM "incident" analysis for each newly-created incident window.
+    """Fire an LLM "incident" analysis for newly-created incident windows,
+    at most one per server per `agent.incident_analysis_cooldown_minutes`
+    (see _incidents_to_analyze).
 
     The resulting analysis is linked back to its incident_windows row
     (status -> "analyzed") inside `agent.llm_agent._parse_and_store`, since
@@ -375,6 +431,7 @@ def _trigger_incident_analyses(server_id: str, incident_ids: list[int]):
     if not get_config().get("agent", {}).get("enabled", False):
         return
 
+    incident_ids = _incidents_to_analyze(server_id, incident_ids)
     for incident_id in incident_ids:
         try:
             from agent.llm_agent import run_analysis

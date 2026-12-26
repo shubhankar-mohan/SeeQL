@@ -117,6 +117,11 @@ agent:
   explain_cap: 3                    # max EXPLAIN-against-prod calls per analysis
   schedule_seconds: 900             # 15 minutes
   skip_quiet: true                  # Skip analysis when nothing interesting is happening
+  # A new incident window triggers an LLM "incident" analysis. At most one per
+  # server per this many minutes (0 = no cap); skipped incidents stay listed
+  # for the routine analysis. A window that just continues a recent one (same
+  # metric, within the resolve quiet period) never triggers one.
+  incident_analysis_cooldown_minutes: 60
   # --- Privacy: what reaches the LLM ---
   # Live statement text (processlist, transactions, lock waits) and slow-log
   # samples can contain literal values from your workload (emails, ids, ...).

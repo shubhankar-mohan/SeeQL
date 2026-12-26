@@ -19,8 +19,13 @@ All writes happen inside a single connection so `event_count` and
 autocommit-on-exit gives us transaction semantics for the whole batch.
 
 Returns the list of newly-created incident IDs so the scheduler can fire a
-Slack notification (see Phase 1.11) only for *new* incidents — not for
-extensions of existing ones.
+Slack notification (see Phase 1.11) and an LLM analysis only for *new*
+incidents — not for extensions of existing ones, and not for continuations:
+a window opened within the continuation period (the larger of the gap and
+`incident_resolve_quiet_minutes`) after another window on the same server
+that shares a metric is the same condition coming back — after a
+max-duration split or a flap — so it is recorded but not announced (see
+_continued_from).
 """
 
 from __future__ import annotations
@@ -102,18 +107,29 @@ def _resolve_quiet_minutes() -> int:
     )
 
 
+def _continuation_minutes() -> int:
+    """How soon after a window ends a new window on the same metric still
+    counts as the same condition. A max-duration split opens the next window
+    within the gap; a flapping metric returns before the resolve sweep's
+    quiet period has passed."""
+    return max(_gap_minutes(), _resolve_quiet_minutes())
+
+
 def update_windows(server_id: str) -> list[int]:
     """
     Process ungrouped anomaly events for one server.
 
     Returns:
-        IDs of any NEWLY-CREATED incident windows (empty list if all events
-        were attached to existing open incidents). Used by the scheduler to
-        fire Slack notifications only on new incidents.
+        IDs of the NEWLY-CREATED incident windows that are new incidents
+        (empty list if all events were attached to existing open incidents
+        or only opened continuations of a recent window). Used by the
+        scheduler to fire Slack notifications and LLM analyses only on new
+        incidents.
     """
     gap_min = _gap_minutes()
     max_dur_min = _max_duration_minutes()
     new_ids: list[int] = []
+    created_ids: list[int] = []
 
     with get_mon_connection() as conn:
         # Ordered oldest → newest so each event sees any incidents already
@@ -132,8 +148,21 @@ def update_windows(server_id: str) -> list[int]:
             incident_id, created = _attach_or_create(
                 conn, server_id, event, gap_min, max_dur_min
             )
-            if created and incident_id not in new_ids:
+            if created and incident_id not in created_ids:
+                created_ids.append(incident_id)
+
+        # Judged after the whole batch so a window's metrics are complete
+        # (one cycle writes several events with the same timestamp).
+        within = _continuation_minutes()
+        for incident_id in created_ids:
+            previous = _continued_from(conn, server_id, incident_id, within)
+            if previous is None:
                 new_ids.append(incident_id)
+            else:
+                logger.info(
+                    "Incident %d on %s continues incident %d (same metric within %d min); "
+                    "no new analysis or notification", incident_id, server_id, previous, within,
+                )
 
     if new_ids:
         _notify_slack(new_ids, server_id)
@@ -259,6 +288,53 @@ def _attach_or_create(
     )
 
     return incident_id, created
+
+
+def _continued_from(conn, server_id: str, incident_id: int, within_min: int) -> int | None:
+    """The window `incident_id` continues, or None if it is a new incident.
+
+    A predecessor is another window on the same server, in any status, that
+    started before this one, ended no more than `within_min` before this one
+    started, and shares at least one metric with it. When the predecessor
+    has an analysis, this window is linked to it (status 'analyzed'): that
+    analysis covers the same condition. No schema change: the link is the
+    existing analysis_id column.
+    """
+    new = conn.execute(
+        "SELECT start_time, involved_metrics FROM incident_windows WHERE id = ?",
+        (incident_id,),
+    ).fetchone()
+    if new is None:
+        return None
+    metrics = set(json.loads(new["involved_metrics"]))
+    start = new["start_time"]
+    candidates = conn.execute(
+        """
+        SELECT id, analysis_id, involved_metrics
+        FROM incident_windows
+        WHERE server_id = ? AND id != ?
+          AND start_time >= strftime('%Y-%m-%dT%H:%M:%f', ?, ?)
+          AND julianday(start_time) <= julianday(?)
+          AND julianday(end_time) >= julianday(?, ?)
+        ORDER BY julianday(end_time) DESC, id DESC
+        """,
+        (
+            server_id, incident_id,
+            start, f"-{MAX_WINDOW_MINUTES + within_min} minutes",
+            start,
+            start, f"-{within_min} minutes",
+        ),
+    ).fetchall()
+    for row in candidates:
+        if metrics & set(json.loads(row["involved_metrics"])):
+            if row["analysis_id"] is not None:
+                conn.execute(
+                    "UPDATE incident_windows SET analysis_id = ?, status = 'analyzed' "
+                    "WHERE id = ? AND status = 'detected'",
+                    (row["analysis_id"], incident_id),
+                )
+            return row["id"]
+    return None
 
 
 def get_dominant_metric(incident_id: int) -> str | None:

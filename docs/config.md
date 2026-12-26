@@ -224,6 +224,7 @@ agent:
   max_tool_rounds: 10
   schedule_seconds: 900               # How often the routine analysis runs
   skip_quiet: true                    # Skip cycles with nothing interesting
+  incident_analysis_cooldown_minutes: 60  # Max one incident analysis per server per N min (0 = off)
   anthropic_api_key: "${ANTHROPIC_API_KEY}"
   state_builder:
     trend_threshold: 0.2              # 20% change = "up" / "down"
