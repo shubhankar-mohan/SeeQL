@@ -94,9 +94,21 @@ monitoring_db:
   wal_mode: true
   busy_timeout_ms: 5000
   max_size_mb: 5000                    # 5 GB of live data — see the retention size guard below
+  wal_max_mb: 64                       # rewind the WAL once it passes this size
 ```
 
 Env: `SEEQL_DB_MAX_SIZE_MB`.
+
+**WAL size.** SQLite rewinds the WAL to its start only when no reader is
+still using it, so readers that overlap back to back (dashboard, API, MCP,
+agent) keep it growing, fastest during a retention purge. Once the `-wal`
+file passes `wal_max_mb`, the writer runs a `RESTART` checkpoint after its
+commit: it copies the pages back and waits, for at most 2 s, for the queries
+already running to finish (collectors wait meanwhile; new readers don't).
+The next write then starts the WAL over, and `journal_size_limit` (half of
+`wal_max_mb`) cuts the file back. If readers outlast the 2 s, the next try
+is when the WAL has grown by another `wal_max_mb` (logged at INFO). `0`
+turns this off.
 
 ## Collection intervals
 

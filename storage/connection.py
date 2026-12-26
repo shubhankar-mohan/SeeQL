@@ -17,9 +17,11 @@ SQLite design notes:
     - Connection is created once and reused — no pool needed for SQLite.
 """
 
+import os
 import sqlite3
 import logging
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Generator
@@ -259,6 +261,30 @@ def get_prod_connection(server_id: str | None = None) -> Generator:
 _mon_conn: sqlite3.Connection | None = None
 _mon_lock = threading.Lock()
 
+# WAL rewinding. SQLite rewinds the WAL to its start only when no reader is
+# still using it. Readers that overlap back to back (dashboard, API, MCP,
+# agent) always are, so the automatic PASSIVE checkpoints copy pages back
+# but never rewind it, and the WAL grows for as long as the reads go on
+# (fastest during a retention purge). Once the file passes
+# monitoring_db.wal_max_mb, the writer runs a RESTART checkpoint after its
+# commit, and the next write starts the WAL over; journal_size_limit (half
+# of wal_max_mb) then cuts the file back.
+#
+# A RESTART copies pages back up to the oldest snapshot a reader holds, then
+# waits for every reader to leave the WAL. If a reader held an old snapshot
+# during the copy, the copy is partial, so new readers keep using the WAL
+# and the wait can't end however long it is. A fresh attempt copies
+# everything (that reader has moved on) and then only waits for the queries
+# already running. So: short attempts, repeated for up to
+# _WAL_RESTART_BUDGET_SEC (collectors wait that long at most). If readers
+# outlast that, the next try is when the WAL has grown by wal_max_mb again.
+DEFAULT_WAL_MAX_MB = 64
+_WAL_RESTART_WAIT_MS = 50           # per attempt
+_WAL_RESTART_BUDGET_SEC = 2.0       # all attempts together
+_wal_path: str | None = None
+_wal_max_bytes = 0
+_wal_retry_at = 0                   # WAL size for the next try after a failed one
+
 
 def _get_mon_connection_raw() -> sqlite3.Connection:
     """
@@ -290,8 +316,18 @@ def _get_mon_connection_raw() -> sqlite3.Connection:
     )
 
     # --- SQLite pragmas for performance ---
+    global _wal_path, _wal_max_bytes, _wal_retry_at
+    _wal_path = None
     if config.get("wal_mode", True):
         conn.execute("PRAGMA journal_mode=WAL")
+        try:
+            _wal_max_bytes = int(float(config.get("wal_max_mb", DEFAULT_WAL_MAX_MB)) * 2**20)
+        except (TypeError, ValueError):
+            _wal_max_bytes = DEFAULT_WAL_MAX_MB * 2**20
+        if _wal_max_bytes > 0 and str(db_path) != ":memory:":
+            _wal_path = f"{db_path}-wal"
+            _wal_retry_at = 0
+            conn.execute(f"PRAGMA journal_size_limit = {_wal_max_bytes // 2}")
     conn.execute("PRAGMA busy_timeout = %d" % config.get("busy_timeout_ms", 5000))
     conn.execute("PRAGMA synchronous = NORMAL")   # Safe with WAL, faster than FULL
     conn.execute("PRAGMA cache_size = -64000")     # 64 MB page cache
@@ -328,6 +364,42 @@ def get_mon_connection() -> Generator:
             conn.rollback()
             logger.error(f"Monitoring DB error: {e}")
             raise
+        _rewind_wal_if_large(conn)
+
+
+def _rewind_wal_if_large(conn: sqlite3.Connection) -> None:
+    """RESTART checkpoint once the WAL file passes wal_max_mb (see the
+    comment at _WAL_RESTART_WAIT_MS). Called with _mon_lock held, after a
+    commit."""
+    global _wal_retry_at
+    if _wal_path is None:
+        return
+    try:
+        size = os.path.getsize(_wal_path)
+        if size <= max(_wal_max_bytes, _wal_retry_at):
+            return
+        busy_ms = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute(f"PRAGMA busy_timeout = {min(busy_ms, _WAL_RESTART_WAIT_MS)}")
+        deadline = time.monotonic() + _WAL_RESTART_BUDGET_SEC
+        try:
+            while True:
+                busy, frames, copied = conn.execute("PRAGMA wal_checkpoint(RESTART)").fetchone()
+                if not busy:
+                    _wal_retry_at = 0
+                    return
+                if time.monotonic() >= deadline:
+                    break
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {busy_ms}")
+    except Exception as e:
+        logger.debug(f"WAL checkpoint skipped: {e}")
+        return
+    _wal_retry_at = size + _wal_max_bytes
+    logger.info(
+        f"WAL is {size / 2**20:.0f} MB and readers kept using it for "
+        f"{_WAL_RESTART_BUDGET_SEC:g}s ({copied}/{frames} pages copied back); "
+        f"trying again at {_wal_retry_at / 2**20:.0f} MB"
+    )
 
 
 @contextmanager
@@ -362,13 +434,14 @@ def get_mon_reader() -> Generator:
 
 def reset_connections():
     """Reset all connection state. Used by tests."""
-    global _mon_conn
+    global _mon_conn, _wal_path
     if _mon_conn is not None:
         try:
             _mon_conn.close()
         except Exception:
             pass
         _mon_conn = None
+    _wal_path = None
     _connection_manager.close_all()
 
 

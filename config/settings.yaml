@@ -33,6 +33,7 @@ monitoring_db:
   busy_timeout_ms: 5000             # Wait up to 5s if DB is locked
   max_size_mb: 5000                 # Max live data (file minus freelist) in MB; above 90% of it retention
                                     # is shortened to fit (docs/config.md). Override with SEEQL_DB_MAX_SIZE_MB
+  wal_max_mb: 64                    # Past this, the writer waits (<= 2 s) for readers and rewinds the WAL
 
 # --- Collection Intervals (seconds) ---
 intervals:
