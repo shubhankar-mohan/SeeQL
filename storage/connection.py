@@ -93,8 +93,7 @@ class ConnectionManager:
                 cursor.fetchone()
                 return True
             finally:
-                if conn.is_connected():
-                    conn.close()
+                _return_to_pool(conn, server_id)
         except Exception as e:
             logger.error(f"Health check failed for '{server_id}': {e}")
             return False
@@ -102,6 +101,23 @@ class ConnectionManager:
     def close_all(self) -> None:
         """Close all connection pools."""
         self._pools.clear()
+
+
+def _return_to_pool(conn, server_id: str) -> None:
+    """Give a checked-out connection back to its pool, even a dead one.
+
+    PooledMySQLConnection.close() is the only way the pool gets its slot
+    back. Skipping it for a connection that died mid-query (KILL, server
+    restart, network drop) leaked one slot per death until every checkout
+    failed with "pool exhausted" while MySQL was up. close() re-queues the
+    connection even when its session reset fails on the dead socket, and
+    the pool reconnects it on the next checkout, so the reset error is only
+    logged here; it must not hide the error that killed the query.
+    """
+    try:
+        conn.close()
+    except Exception as e:
+        logger.debug(f"Returned a dead connection to the pool ({server_id}): {e}")
 
 
 # Module-level singleton
@@ -138,8 +154,8 @@ def get_prod_connection(server_id: str | None = None) -> Generator:
         logger.error(f"Production DB connection error ({server_id}): {e}")
         raise
     finally:
-        if conn and conn.is_connected():
-            conn.close()  # returns to pool
+        if conn is not None:
+            _return_to_pool(conn, server_id)
 
 
 # ---------------------------------------------------------------------------

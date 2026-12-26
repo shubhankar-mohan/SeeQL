@@ -41,6 +41,22 @@ TRANSIENT_ERRORS = {
 }
 
 
+def _is_transient(e: mysql.connector.Error) -> bool:
+    """Connection churn worth a retry, as opposed to a broken query.
+
+    Besides the errno list: PoolError means every pooled connection is
+    checked out right now, and an OperationalError without a server errno
+    ("MySQL Connection not available") means the socket was already gone
+    when the query was sent. The pool reconnects on the next checkout.
+    """
+    if isinstance(e, mysql.connector.errors.PoolError):
+        return True
+    errno = getattr(e, "errno", None)
+    if isinstance(e, mysql.connector.errors.OperationalError) and errno in (None, -1):
+        return True
+    return errno in TRANSIENT_ERRORS
+
+
 class BaseCollector(ABC):
 
     @property
@@ -113,7 +129,7 @@ class BaseCollector(ABC):
 
             except mysql.connector.Error as e:
                 elapsed = time.monotonic() - start
-                is_transient = getattr(e, "errno", None) in TRANSIENT_ERRORS
+                is_transient = _is_transient(e)
 
                 if is_transient and attempt < MAX_RETRIES:
                     wait = RETRY_BACKOFF_SEC * (2 ** attempt)
