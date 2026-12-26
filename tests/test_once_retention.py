@@ -11,7 +11,7 @@ works on the real SQLite file.
 
 import socket
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -22,6 +22,10 @@ from collectors import base
 from storage import retention
 from storage.connection import reset_connections
 from storage.state import get_state, set_state
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 def _closed_port() -> int:
@@ -56,7 +60,7 @@ def _old_rows(db_path) -> int:
     with sqlite3.connect(db_path) as c:
         return c.execute(
             "SELECT COUNT(*) FROM global_status_snapshots WHERE snapshot_time < ?",
-            ((datetime.utcnow() - timedelta(days=90)).isoformat(),)).fetchone()[0]
+            ((_utcnow() - timedelta(days=90)).isoformat(),)).fetchone()[0]
 
 
 def _add_old_row(db_path):
@@ -64,7 +68,7 @@ def _add_old_row(db_path):
         c.execute(
             "INSERT INTO global_status_snapshots (snapshot_time, server_id, variable_name, "
             "raw_value) VALUES (?, 'srv', 'Questions', 1)",
-            ((datetime.utcnow() - timedelta(days=200)).isoformat(),))
+            ((_utcnow() - timedelta(days=200)).isoformat(),))
 
 
 def test_once_runs_retention_on_a_fresh_db(once_env, capsys):
@@ -77,7 +81,7 @@ def test_once_runs_retention_on_a_fresh_db(once_env, capsys):
 
 def test_once_skips_retention_run_less_than_a_day_ago(once_env):
     set_state(retention.LAST_SUCCESS_KEY,
-              (datetime.utcnow() - timedelta(hours=23)).isoformat())
+              (_utcnow() - timedelta(hours=23)).isoformat())
     _add_old_row(once_env)
     main.cmd_once()
     assert _old_rows(once_env) == 1
@@ -85,12 +89,12 @@ def test_once_skips_retention_run_less_than_a_day_ago(once_env):
 
 def test_once_runs_retention_again_after_a_day(once_env):
     set_state(retention.LAST_SUCCESS_KEY,
-              (datetime.utcnow() - timedelta(hours=25)).isoformat())
+              (_utcnow() - timedelta(hours=25)).isoformat())
     _add_old_row(once_env)
     main.cmd_once()
     assert _old_rows(once_env) == 0
     last = datetime.fromisoformat(get_state(retention.LAST_SUCCESS_KEY))
-    assert datetime.utcnow() - last < timedelta(minutes=5)
+    assert _utcnow() - last < timedelta(minutes=5)
 
 
 def test_a_failed_run_is_not_recorded(once_env, monkeypatch):
