@@ -856,6 +856,38 @@ def partial_active_transactions(request: Request):
     })
 
 
+@router.get("/dashboard/partials/incidents", response_class=HTMLResponse)
+def partial_incidents(request: Request, server: str = None):
+    """Recent incident cards. Rendered here, autoescaped, rather than built
+    from the JSON API in the browser: an hx-get on JSON swaps the raw body
+    (stored text included) into the page before any script can escape it."""
+    from api.dashboard_api import incidents_recent
+    incidents, error = [], False
+    try:
+        incidents = incidents_recent(limit=5, status=None, server=server)
+    except Exception:
+        logger.exception("recent incidents widget failed")
+        error = True
+    return request.app.state.templates.TemplateResponse(request, "partials/incidents_list.html", {
+        "request": request, "incidents": incidents, "error": error,
+    })
+
+
+@router.get("/dashboard/partials/investigations", response_class=HTMLResponse)
+def partial_investigations(request: Request, server: str = None):
+    """Recent investigation cards; see partial_incidents."""
+    from api.dashboard_api import investigations_recent
+    investigations, error = [], False
+    try:
+        investigations = investigations_recent(limit=8, status=None, server=server)
+    except Exception:
+        logger.exception("recent investigations widget failed")
+        error = True
+    return request.app.state.templates.TemplateResponse(request, "partials/investigations_list.html", {
+        "request": request, "investigations": investigations, "error": error,
+    })
+
+
 @router.get("/dashboard/partials/query-detail/{digest}", response_class=HTMLResponse)
 def partial_query_detail(request: Request, digest: str):
     # Grab the most recent query_sample_text (real SQL with actual parameter

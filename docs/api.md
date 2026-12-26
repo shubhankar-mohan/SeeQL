@@ -112,7 +112,7 @@ budgeted LLM tool calls, then continuous sampling with a load guard.
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/webhooks/{provider}` | Inbound alert webhook — verifies signature, dedups, and schedules an investigation |
-| `GET` | `/api/v1/investigations/recent` | Recent investigations (dashboard widget feed) |
+| `GET` | `/api/v1/investigations/recent` | Recent investigations (same data as the dashboard widget) |
 | `GET` | `/api/v1/investigations/{investigation_id}` | Investigation detail: findings + sample counts |
 
 ### `POST /webhooks/{provider}`
