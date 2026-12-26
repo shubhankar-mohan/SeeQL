@@ -143,7 +143,21 @@ limits:
 ```yaml
 slow_loop:
   max_tables_per_cycle: 2000          # Large-schema guardrail, see below
+  snapshot_heartbeat_hours: 6         # Store unchanged tables / index lists again after this long
+  size_change_pct: 1                  # A size move over 1% of the last stored size...
+  size_change_min_mb: 1               # ...and at least 1 MB stores a new row
 ```
+
+`schema_snapshots` gets a row for a table only when its column or index
+fingerprint changes, its size (data + index MB) moves by more than
+`size_change_pct` of the last stored size and at least `size_change_min_mb`, a
+`CREATE TABLE` is stored, or its last row is `snapshot_heartbeat_hours` old.
+A table that is no longer found gets one row with `schema_hash = 'dropped'`.
+The unused and redundant index lists are stored in full, but only when they
+differ from the last list stored or that one is a heartbeat old. Readers take
+each table's newest row from the last two heartbeats, and the newest index
+list. A larger heartbeat stores less; table sizes in the dashboard can then be
+that much older when they moved by less than the thresholds.
 
 The schema-snapshot collector (DDL fingerprinting) orders every table it
 finds by `UPDATE_TIME` descending (tables with no `UPDATE_TIME` sort last)

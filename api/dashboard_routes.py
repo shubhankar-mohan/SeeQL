@@ -14,6 +14,7 @@ from api.digest_window import (
 )
 from api.remediation import get_remediation
 from api.sql_display import display_explain, display_sql
+from storage.schema_tables import LAST_CREATE_STMT_SQL, current_tables_sql
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["dashboard"])
@@ -269,8 +270,7 @@ def dashboard_schema(request: Request, pg_unused: int = 1, pg_redundant: int = 1
     table_sizes = query_rows(f"""
         SELECT table_schema, table_name, table_rows, data_mb, index_mb,
                data_mb + index_mb as total_mb
-        FROM schema_snapshots
-        WHERE {_latest("schema_snapshots")}
+        FROM ({current_tables_sql(sid=":sid")})
         ORDER BY data_mb + index_mb DESC LIMIT 50
     """, p)
 
@@ -594,9 +594,8 @@ def dashboard_todo(request: Request, server: str = None):
     # Tables without PK
     no_pk = query_rows(f"""
         SELECT DISTINCT table_schema, table_name
-        FROM schema_snapshots
-        WHERE {_latest("schema_snapshots")}
-          AND create_stmt NOT LIKE '%PRIMARY KEY%'
+        FROM ({current_tables_sql(sid=":sid")}) c
+        WHERE {LAST_CREATE_STMT_SQL} NOT LIKE '%PRIMARY KEY%'
         LIMIT 10
     """, p)
 
@@ -658,9 +657,8 @@ def dashboard_todo(request: Request, server: str = None):
     storage = query_rows(f"""
         SELECT table_schema, table_name, table_rows, data_mb, index_mb,
                CASE WHEN data_mb > 0 THEN index_mb / data_mb ELSE 0 END as idx_ratio
-        FROM schema_snapshots
-        WHERE {_latest("schema_snapshots")}
-          AND data_mb > 10
+        FROM ({current_tables_sql(sid=":sid")})
+        WHERE data_mb > 10
         ORDER BY data_mb + index_mb DESC LIMIT 5
     """, p)
     if storage:

@@ -10,6 +10,7 @@ from api.query_helpers import (
     cached_read, cached_window_read, parse_time_range, query_rows, query_single,
     resolve_server_id,
 )
+from storage.schema_tables import current_tables_sql
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["dashboard-api"])
@@ -386,7 +387,8 @@ def list_schemas(server: str = QueryParam(default=None)):
     """
     Returns `{schemas: [names], tables: [{schema, name}]}` for the
     schema/table filter dropdowns on the dashboard, from the latest snapshot of
-    `query_digest_snapshots`, `table_io_snapshots` and `schema_snapshots`.
+    `query_digest_snapshots` and `table_io_snapshots`, and the current tables
+    in `schema_snapshots`.
     """
     server = resolve_server_id(server)
 
@@ -409,14 +411,11 @@ def list_schemas(server: str = QueryParam(default=None)):
               {_sf(server)}
             UNION
             SELECT DISTINCT table_schema AS name
-            FROM schema_snapshots
-            WHERE table_schema IS NOT NULL
-              {latest('schema_snapshots')}
-              {_sf(server)}
+            FROM ({current_tables_sql()})
         )
         ORDER BY name
     """
-    schemas_params = (server,) * 6  # latest() + _sf() per source
+    schemas_params = (server,) * 6  # two per source
     schemas = [r["name"] for r in query_rows(schemas_sql, schemas_params)]
 
     tables_sql = f"""
@@ -428,10 +427,7 @@ def list_schemas(server: str = QueryParam(default=None)):
               {_sf(server)}
             UNION
             SELECT table_schema AS schema, table_name AS name
-            FROM schema_snapshots
-            WHERE table_schema IS NOT NULL
-              {latest('schema_snapshots')}
-              {_sf(server)}
+            FROM ({current_tables_sql()})
         )
         GROUP BY schema, name
         ORDER BY schema, name
@@ -455,11 +451,7 @@ def schema_table_sizes(
     sql = f"""
         SELECT table_schema, table_name, table_rows, data_mb, index_mb,
                data_mb + index_mb as total_mb
-        FROM schema_snapshots
-        WHERE snapshot_time = (
-            SELECT MAX(snapshot_time) FROM schema_snapshots WHERE server_id = ?
-        )
-          AND server_id = ?
+        FROM ({current_tables_sql()})
         ORDER BY {order} DESC
     """
     return query_rows(sql, (server, server))

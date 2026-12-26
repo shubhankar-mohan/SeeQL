@@ -46,9 +46,9 @@ Schema + index analysis — rare events, heavy queries.
 
 | Collector | Reads | Writes to | Purpose |
 |-----------|-------|-----------|---------|
-| `schema_snapshot` | `information_schema.COLUMNS` + `STATISTICS` + `SHOW CREATE TABLE` | `schema_snapshots`, `ddl_changes` | Schema + index fingerprints; diff against last snapshot to detect DDL changes. `SHOW CREATE TABLE` runs for changed and new tables, and once a week per table otherwise (at most 250 a cycle), so each `ddl_changes` row carries the previous CREATE TABLE as `old_ddl` |
-| `unused_indexes` | `performance_schema.table_io_waits_summary_by_index_usage` | `unused_indexes` | Indexes with zero reads |
-| `redundant_indexes` | `information_schema.STATISTICS` | `redundant_indexes` | Prefix-duplicate indexes |
+| `schema_snapshot` | `information_schema.COLUMNS` + `STATISTICS` + `SHOW CREATE TABLE` | `schema_snapshots`, `ddl_changes` | Schema + index fingerprints; diff against last snapshot to detect DDL changes. `SHOW CREATE TABLE` runs for changed and new tables, and once a week per table otherwise (at most 250 a cycle), so each `ddl_changes` row carries the previous CREATE TABLE as `old_ddl`. A table's row is stored only when it changed (fingerprints, a size move over 1% and 1 MB, a stored CREATE TABLE) or every `slow_loop.snapshot_heartbeat_hours` (6); a table no longer found gets one `dropped` row |
+| `unused_indexes` | `sys.schema_unused_indexes` | `unused_index_snapshots` | Indexes with zero reads; the full list, stored when it changes or every heartbeat |
+| `redundant_indexes` | `sys.schema_redundant_indexes` | `redundant_index_snapshots` | Prefix-duplicate indexes; stored like `unused_indexes` |
 | `global_variables` | `SHOW GLOBAL VARIABLES` | `global_variable_snapshots` | Config drift detection |
 
 ## Retention loop — daily

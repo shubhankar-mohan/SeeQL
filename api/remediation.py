@@ -5,6 +5,7 @@ import re
 import logging
 from api.digest_window import increases, latest_in_window, recent_vs_baseline, window_totals
 from api.query_helpers import query_rows, query_single
+from storage.schema_tables import current_tables_sql
 
 logger = logging.getLogger(__name__)
 
@@ -400,13 +401,11 @@ def _extract_table_and_where_columns(digest_text: str) -> tuple[str, list[str]]:
 
 
 def _guess_schema(table: str, server_id: str | None = None) -> str:
-    """Find the schema of a table in the server's latest schema snapshot."""
+    """Find the schema of a table among the server's current tables."""
     server_id = _server(server_id)
-    row = query_single("""
-        SELECT table_schema FROM schema_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM schema_snapshots
-                               WHERE server_id = ?)
-          AND server_id = ? AND table_name = ?
+    row = query_single(f"""
+        SELECT table_schema FROM ({current_tables_sql()})
+        WHERE table_name = ?
         LIMIT 1
     """, (server_id, server_id, table))
     return row["table_schema"] if row else ""

@@ -67,6 +67,14 @@ slow_loop:
   # be recorded as a fresh snapshot rather than an old->new ddl_changes
   # diff once that table is finally processed again.
   max_tables_per_cycle: 2000
+  # schema_snapshots and the unused/redundant index lists store only what
+  # changed. An unchanged table or list is stored again after this many hours,
+  # which bounds how stale a table size can be.
+  snapshot_heartbeat_hours: 6
+  # A table's size (data + index MB) counts as changed when it moves by more
+  # than size_change_pct of its last stored size and at least size_change_min_mb.
+  size_change_pct: 1
+  size_change_min_mb: 1
 
 # --- Data Retention ---
 retention:
