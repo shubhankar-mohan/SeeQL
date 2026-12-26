@@ -2,6 +2,7 @@
 
 import logging
 from fastapi import APIRouter, Query as QueryParam
+from api.digest_window import increases, latest_in_window, window_totals
 from api.query_helpers import parse_time_range, query_rows, query_single, resolve_server_id
 
 logger = logging.getLogger(__name__)
@@ -23,6 +24,10 @@ def _sp(server: str | None, *other_params) -> tuple:
 # ---------------------------------------------------------------------------
 # Queries
 # ---------------------------------------------------------------------------
+
+_TOP_COUNTERS = ("exec_count", "total_time_sec", "rows_examined", "rows_sent", "full_scans",
+                 "no_index_used", "tmp_tables", "tmp_disk_tables")
+
 
 @router.get("/queries/top",
     summary="Top-N queries by metric",
@@ -52,41 +57,30 @@ def queries_top(
     }
     sort_col = sort if sort in allowed_sorts else "total_time_sec"
 
-    # Build optional filters
-    extra_where = ""
-    extra_params: list = []
+    # Window values from cumulative counters: see api/digest_window.py.
+    params: dict = {"start": start, "end": end, "limit": limit}
+    where = ""
+    if server:
+        where += " AND server_id = :sid"
+        params["sid"] = server
     if schema:
-        extra_where += " AND schema_name = ?"
-        extra_params.append(schema)
+        where += " AND schema_name = :schema"
+        params["schema"] = schema
     if table:
-        extra_where += " AND digest_text LIKE ?"
-        extra_params.append(f"%{table}%")
+        where += " AND digest_text LIKE :table"
+        params["table"] = f"%{table}%"
 
     sql = f"""
-        SELECT
-            digest,
-            digest_text,
-            schema_name,
-            SUM(exec_count) as exec_count,
-            SUM(total_time_sec) as total_time_sec,
-            AVG(avg_time_sec) as avg_time_sec,
-            MAX(max_time_sec) as max_time_sec,
-            SUM(rows_examined) as rows_examined,
-            SUM(rows_sent) as rows_sent,
-            SUM(full_scans) as full_scans,
-            SUM(no_index_used) as no_index_used,
-            SUM(tmp_tables) as tmp_tables,
-            SUM(tmp_disk_tables) as tmp_disk_tables,
-            MAX(last_seen) as last_seen
-        FROM query_digest_snapshots
-        WHERE snapshot_time BETWEEN ? AND ?
-          {_sf(server)}
-          {extra_where}
-        GROUP BY +digest
-        ORDER BY {sort_col} DESC
-        LIMIT ?
+        WITH agg AS ({window_totals(_TOP_COUNTERS, ":start", ":end", where)})
+        SELECT a.digest, l.digest_text, l.schema_name,
+               a.exec_count, a.total_time_sec, a.avg_time_sec, a.max_time_sec,
+               a.rows_examined, a.rows_sent, a.full_scans, a.no_index_used,
+               a.tmp_tables, a.tmp_disk_tables, l.last_seen
+        FROM (SELECT * FROM agg ORDER BY {sort_col} DESC, digest LIMIT :limit) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window(
+            "a.digest", ":start", ":end", "AND +server_id = :sid" if server else "")}
+        ORDER BY a.{sort_col} DESC, a.digest
     """
-    params = (start, end, *_sp(server), *extra_params, limit)
     return query_rows(sql, params)
 
 
@@ -128,6 +122,9 @@ def query_explain(digest: str, server: str = QueryParam(default=None)):
     return query_single(sql, (digest, *_sp(server)))
 
 
+_LAST_HOUR = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')"
+
+
 @router.get("/queries/regressions")
 def query_regressions(
     threshold: float = QueryParam(default=3.0),
@@ -139,11 +136,10 @@ def query_regressions(
     sql = f"""
         WITH recent AS (
             SELECT digest, digest_text, AVG(avg_time_sec) as recent_avg,
-                   SUM(exec_count) as recent_execs
-            FROM query_digest_snapshots
-            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-              {sf}
-            GROUP BY +digest
+                   COALESCE(SUM(d_exec_count), 0) as recent_execs
+            FROM ({increases(["exec_count"], _LAST_HOUR, where=sf,
+                             carry=["digest_text", "avg_time_sec"])})
+            GROUP BY digest
         ),
         baseline AS (
             SELECT digest, AVG(avg_time_sec) as baseline_avg

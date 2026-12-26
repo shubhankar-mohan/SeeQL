@@ -10,6 +10,7 @@ The state builder passes server_id through all query calls.
 """
 
 from alerting.incidents import WINDOW_LOOKBACK
+from api.digest_window import increases
 
 # --- Current State (last N minutes) ---
 
@@ -136,15 +137,16 @@ WHERE q.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
   )
 """
 
+# recent_execs: executions in the last hour, from the increases of the
+# cumulative exec_count (api/digest_window.py), not a SUM of snapshots.
 QUERY_REGRESSIONS = """
 WITH recent AS (
     SELECT digest, digest_text, schema_name,
            AVG(avg_time_sec) as recent_avg,
-           SUM(exec_count) as recent_execs
-    FROM query_digest_snapshots
-    WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-      AND server_id = ?
-    GROUP BY +digest
+           COALESCE(SUM(d_exec_count), 0) as recent_execs
+    FROM (""" + increases(["exec_count"], "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')",
+                          where="AND server_id = ?", carry=["digest_text", "avg_time_sec"]) + """)
+    GROUP BY digest
 ),
 baseline AS (
     SELECT digest, AVG(avg_time_sec) as baseline_avg

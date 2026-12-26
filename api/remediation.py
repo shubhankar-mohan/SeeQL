@@ -3,9 +3,14 @@
 import json
 import re
 import logging
+from api.digest_window import increases, latest_in_window, window_totals
 from api.query_helpers import query_rows, query_single
 
 logger = logging.getLogger(__name__)
+
+_COUNTERS = ("exec_count", "total_time_sec", "rows_examined", "rows_sent", "full_scans",
+             "no_index_used")
+_LAST_24H = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')"
 
 
 # ---------------------------------------------------------------------------
@@ -85,23 +90,16 @@ def suggest_indexes() -> list[dict]:
     seen_tables = set()  # avoid duplicate suggestions per table+columns
 
     # 1. Queries with high exam/sent ratio + full scans or no_index_used
-    problem_queries = query_rows("""
-        SELECT digest, digest_text, schema_name,
-               SUM(exec_count) as exec_count,
-               AVG(avg_time_sec) as avg_time_sec,
-               SUM(total_time_sec) as total_time_sec,
-               SUM(rows_examined) as rows_examined,
-               SUM(rows_sent) as rows_sent,
-               SUM(full_scans) as full_scans,
-               SUM(no_index_used) as no_index_used,
-               MAX(last_seen) as last_seen
-        FROM query_digest_snapshots
-        WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
-        GROUP BY +digest
-        HAVING (SUM(full_scans) > 0 OR SUM(no_index_used) > 0
-                OR (SUM(rows_sent) > 0 AND CAST(SUM(rows_examined) AS REAL) / SUM(rows_sent) > 100))
-        ORDER BY SUM(total_time_sec) DESC
-        LIMIT 20
+    # Counters are increases over the last 24h (api/digest_window.py).
+    problem_queries = query_rows(f"""
+        WITH agg AS ({window_totals(_COUNTERS, _LAST_24H)})
+        SELECT a.*, l.digest_text, l.schema_name, l.last_seen
+        FROM (SELECT * FROM agg
+              WHERE full_scans > 0 OR no_index_used > 0
+                 OR (rows_sent > 0 AND CAST(rows_examined AS REAL) / rows_sent > 100)
+              ORDER BY total_time_sec DESC, digest LIMIT 20) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window("a.digest", _LAST_24H)}
+        ORDER BY a.total_time_sec DESC, a.digest
     """)
 
     for q in problem_queries:
@@ -226,22 +224,13 @@ def get_queries_to_optimize() -> list[dict]:
     """
     results = []
 
-    queries = query_rows("""
-        SELECT digest, digest_text, schema_name,
-               SUM(exec_count) as exec_count,
-               AVG(avg_time_sec) as avg_time_sec,
-               SUM(total_time_sec) as total_time_sec,
-               SUM(rows_examined) as rows_examined,
-               SUM(rows_sent) as rows_sent,
-               SUM(full_scans) as full_scans,
-               SUM(no_index_used) as no_index_used,
-               MAX(last_seen) as last_seen,
-               MIN(snapshot_time) as first_seen
-        FROM query_digest_snapshots
-        WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
-        GROUP BY +digest
-        ORDER BY SUM(total_time_sec) DESC
-        LIMIT 15
+    # Counters are increases over the last 24h (api/digest_window.py).
+    queries = query_rows(f"""
+        WITH agg AS ({window_totals(_COUNTERS, _LAST_24H)})
+        SELECT a.*, a.first_snapshot AS first_seen, l.digest_text, l.schema_name, l.last_seen
+        FROM (SELECT * FROM agg ORDER BY total_time_sec DESC, digest LIMIT 15) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window("a.digest", _LAST_24H)}
+        ORDER BY a.total_time_sec DESC, a.digest
     """)
 
     for q in queries:
@@ -301,14 +290,15 @@ def get_queries_to_optimize() -> list[dict]:
             )
 
         # Get frequency stats
-        freq = query_single("""
+        # Executions in the last 1h/24h/7d: increases of the cumulative
+        # count, each counted at the snapshot that measured it.
+        freq = query_single(f"""
             SELECT
-                SUM(CASE WHEN snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour') THEN exec_count ELSE 0 END) as last_1h,
-                SUM(CASE WHEN snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours') THEN exec_count ELSE 0 END) as last_24h,
-                SUM(exec_count) as last_7d
-            FROM query_digest_snapshots
-            WHERE digest = ?
-              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
+                COALESCE(SUM(CASE WHEN snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour') THEN d_exec_count END), 0) as last_1h,
+                COALESCE(SUM(CASE WHEN snapshot_time >= {_LAST_24H} THEN d_exec_count END), 0) as last_24h,
+                COALESCE(SUM(d_exec_count), 0) as last_7d
+            FROM ({increases(["exec_count"], "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')",
+                             where="AND digest = ?")})
         """, (q["digest"],))
 
         # Get index suggestion

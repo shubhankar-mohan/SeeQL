@@ -7,12 +7,18 @@ from fastapi.responses import HTMLResponse
 from api.query_helpers import (
     query_rows, query_single, resolve_server_id, get_all_servers_for_ui, has_query_data,
 )
+from api.digest_window import increases, latest_in_window, window_totals
 from api.remediation import get_remediation
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["dashboard"])
 
 PAGE_SIZE = 25
+
+_PAGE_COUNTERS = ("exec_count", "total_time_sec", "rows_examined", "rows_sent", "full_scans",
+                  "no_index_used")
+_LAST_HOUR = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')"
+_LAST_30_DAYS = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days')"
 
 
 def _server_context(request: Request, server: str | None = None) -> dict:
@@ -168,26 +174,18 @@ def dashboard_queries(request: Request, range: str = "24h", sort: str = "total_t
     pg = max(1, min(pg, total_pages))
     offset = (pg - 1) * PAGE_SIZE
 
+    # Window values from cumulative counters: see api/digest_window.py.
     queries = query_rows(f"""
-        SELECT
-            digest,
-            SUBSTR(digest_text, 1, 120) as digest_text,
-            schema_name,
-            SUM(exec_count) as exec_count,
-            SUM(total_time_sec) as total_time_sec,
-            AVG(avg_time_sec) as avg_time_sec,
-            MAX(max_time_sec) as max_time_sec,
-            SUM(rows_examined) as rows_examined,
-            SUM(rows_sent) as rows_sent,
-            SUM(full_scans) as full_scans,
-            SUM(no_index_used) as no_index_used,
-            MAX(last_seen) as last_seen
-        FROM query_digest_snapshots
-        WHERE snapshot_time BETWEEN ? AND ?
-        GROUP BY +digest
-        ORDER BY {sort_col} DESC
-        LIMIT ? OFFSET ?
-    """, (start, end, PAGE_SIZE, offset))
+        WITH agg AS ({window_totals(_PAGE_COUNTERS, ":start", ":end")})
+        SELECT a.digest, SUBSTR(l.digest_text, 1, 120) as digest_text, l.schema_name,
+               a.exec_count, a.total_time_sec, a.avg_time_sec, a.max_time_sec,
+               a.rows_examined, a.rows_sent, a.full_scans, a.no_index_used,
+               l.last_seen
+        FROM (SELECT * FROM agg ORDER BY {sort_col} DESC, digest
+              LIMIT :limit OFFSET :offset) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window("a.digest", ":start", ":end")}
+        ORDER BY a.{sort_col} DESC, a.digest
+    """, {"start": start, "end": end, "limit": PAGE_SIZE, "offset": offset})
 
     regressions = query_rows("""
         WITH recent AS (
@@ -451,14 +449,14 @@ def dashboard_todo(request: Request, server: str = None):
     diagnostic_items = []
 
     # Query regressions with frequency
-    regressions = query_rows("""
+    regressions = query_rows(f"""
         WITH recent AS (
             SELECT digest, digest_text, schema_name,
                    AVG(avg_time_sec) as recent_avg,
-                   SUM(exec_count) as recent_execs
-            FROM query_digest_snapshots
-            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
-            GROUP BY +digest
+                   COALESCE(SUM(d_exec_count), 0) as recent_execs
+            FROM ({increases(["exec_count"], _LAST_HOUR,
+                             carry=["digest_text", "avg_time_sec"])})
+            GROUP BY digest
         ),
         baseline AS (
             SELECT digest, AVG(avg_time_sec) as baseline_avg
@@ -736,15 +734,18 @@ def api_query_frequency(digest: str, range: str = "24h"):
     """Return hourly execution counts for a query digest."""
     from api.query_helpers import parse_time_range
     start, end = parse_time_range(range)
-    rows = query_rows("""
+    # Executions and average time per hour, from the increases of the
+    # cumulative counters (api/digest_window.py), each counted in the hour
+    # of the snapshot that measured it.
+    rows = query_rows(f"""
         SELECT strftime('%Y-%m-%dT%H:00:00', snapshot_time) as hour,
-               SUM(exec_count) as execs,
-               AVG(avg_time_sec) as avg_time
-        FROM query_digest_snapshots
-        WHERE digest = ? AND snapshot_time BETWEEN ? AND ?
-        GROUP BY strftime('%Y-%m-%dT%H:00:00', snapshot_time)
+               COALESCE(SUM(d_exec_count), 0) as execs,
+               SUM(d_total_time_sec) / NULLIF(SUM(d_exec_count), 0) as avg_time
+        FROM ({increases(["exec_count", "total_time_sec"], ":start", ":end",
+                         where="AND digest = :digest")})
+        GROUP BY 1
         ORDER BY hour
-    """, (digest, start, end))
+    """, {"digest": digest, "start": start, "end": end})
     return [dict(r) for r in rows]
 
 
@@ -894,26 +895,24 @@ def partial_query_detail(request: Request, digest: str):
     # values) via a subquery. The LEFT JOIN ensures we still return aggregate
     # stats even for digests that never captured a sample. Bounded to 30 days,
     # the longest range the queries page offers.
-    query_info = query_single("""
+    # Counters are window increases (api/digest_window.py).
+    query_info = query_single(f"""
+        WITH agg AS ({window_totals(
+            ["exec_count", "total_time_sec", "rows_examined", "rows_sent"],
+            _LAST_30_DAYS, where="AND digest = :digest")})
         SELECT
-            q.digest,
+            a.digest,
             q.digest_text,
             q.schema_name,
-            SUM(q.exec_count) as exec_count,
-            AVG(q.avg_time_sec) as avg_time_sec,
-            SUM(q.total_time_sec) as total_time_sec,
-            SUM(q.rows_examined) as rows_examined,
-            SUM(q.rows_sent) as rows_sent,
+            a.exec_count, a.avg_time_sec, a.total_time_sec, a.rows_examined, a.rows_sent,
             (SELECT query_sample_text
                FROM query_digest_snapshots
-              WHERE digest = ?
+              WHERE digest = :digest
                 AND query_sample_text IS NOT NULL
               ORDER BY snapshot_time DESC LIMIT 1) as query_sample_text
-        FROM query_digest_snapshots q
-        WHERE q.digest = ?
-          AND q.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days')
-        GROUP BY q.digest
-    """, (digest, digest))
+        FROM agg a
+        JOIN query_digest_snapshots q ON q.id = {latest_in_window("a.digest", _LAST_30_DAYS)}
+    """, {"digest": digest})
 
     explain = query_single("""
         SELECT explain_json, captured_at

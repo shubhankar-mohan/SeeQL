@@ -168,7 +168,7 @@
                                 </div>
                                 <div class="text-xs text-pencil/60 truncate font-mono mt-1">{{ q.query_text }}</div>
                                 <div class="flex flex-wrap gap-3 mt-0.5 text-xs text-pencil/40">
-                                    <span>avg: {{ "%.4f"|format(q.avg_time) }}s</span>
+                                    <span>avg: {% if q.avg_time is not none %}{{ "%.4f"|format(q.avg_time) }}s{% else %}n/a{% endif %}</span>
                                     <span>1h: {{ "{:,}".format(q.freq_1h) }}</span>
                                     <span>24h: {{ "{:,}".format(q.freq_24h) }}</span>
                                     <span>7d: {{ "{:,}".format(q.freq_7d) }}</span>

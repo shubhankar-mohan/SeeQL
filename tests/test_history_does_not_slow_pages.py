@@ -63,22 +63,24 @@ def test_old_history_does_not_add_work(counted_app):
         f"{p}: {b} -> {a}" for p, (b, a) in sorted(slower.items(), key=lambda x: -x[1][1]))
 
 
-def _insert_digest(conn, digest, days_ago, execs=1):
+def _insert_digest(conn, digest, days_ago, execs=1, total=1e9):
     ts = (datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days_ago)).isoformat()
     conn.execute(
         "INSERT INTO query_digest_snapshots (snapshot_time, server_id, digest, digest_text, "
         "exec_count, avg_time_sec, total_time_sec, rows_examined, rows_sent, full_scans) "
-        "VALUES (?, 'grandline-prod', ?, 'SELECT * FROM t WHERE a = ?', ?, 2.0, 1e9, 5000, 1, 1)",
-        (ts, digest, execs))
+        "VALUES (?, 'grandline-prod', ?, 'SELECT * FROM t WHERE a = ?', ?, 2.0, ?, 5000, 1, 1)",
+        (ts, digest, execs, total))
     conn.commit()
 
 
 def test_seven_day_frequency_excludes_older_rows(demo_db):  # noqa: F811
+    """Counters are cumulative: the 40-day-old snapshot is only the baseline
+    for the first one in the 7 days, its 5000 executions are not counted."""
     from api.remediation import get_queries_to_optimize
     conn = _REAL_CONNECT(demo_db)
-    _insert_digest(conn, "freq", days_ago=0.01, execs=10)
-    _insert_digest(conn, "freq", days_ago=3, execs=100)
-    _insert_digest(conn, "freq", days_ago=40, execs=5000)
+    _insert_digest(conn, "freq", days_ago=0.01, execs=5110, total=3e9)
+    _insert_digest(conn, "freq", days_ago=3, execs=5100, total=2e9)
+    _insert_digest(conn, "freq", days_ago=40, execs=5000, total=1e9)
 
     q = next(q for q in get_queries_to_optimize() if q["digest"] == "freq")
     assert (q["freq_1h"], q["freq_24h"], q["freq_7d"]) == (10, 10, 110)

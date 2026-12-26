@@ -25,7 +25,7 @@ Aggregated stats; the bulk of what the LLM agent sees.
 
 | Collector | Reads | Writes to | Purpose |
 |-----------|-------|-----------|---------|
-| `query_digests` | `performance_schema.events_statements_summary_by_digest` | `query_digest_snapshots` | Query fingerprints with timing/row stats — the single most important data |
+| `query_digests` | `performance_schema.events_statements_summary_by_digest` | `query_digest_snapshots` | Query fingerprints with timing/row stats — the single most important data. Counters are cumulative; readers report a window as the sum of increases between snapshots ([api/digest_window.py](../api/digest_window.py)) |
 | `wait_events` | `performance_schema.events_waits_summary_global_by_event_name` | `wait_event_snapshots` | What MySQL is waiting on |
 | `table_io` | `performance_schema.table_io_waits_summary_by_table` | `table_io_snapshots` | Per-table read/write IO |
 | `innodb_metrics` | `information_schema.INNODB_METRICS` | `innodb_metric_snapshots` | 300+ InnoDB counters |
