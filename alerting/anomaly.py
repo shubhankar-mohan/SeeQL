@@ -22,7 +22,7 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from alerting.incidents import WINDOW_LOOKBACK
 from alerting.models import Alert, Severity
@@ -109,11 +109,6 @@ class AnomalyResult:
 # Baseline computation queries
 # ---------------------------------------------------------------------------
 
-# For strftime('%w'/'%H') only. Never wrap a column like this in a range filter:
-# it hides the column from the time index. Compare the raw column against
-# strftime('%Y-%m-%dT%H:%M:%f', 'now', ...), the format timestamps are stored in.
-_TS = "REPLACE({time_col}, 'T', ' ')"
-
 # Excludes samples that fall inside a recorded incident window on the same
 # server (P1c-2). Without this, the DETECTION baseline is poisoned by the
 # very incident data it should be comparing the current value against — an
@@ -138,22 +133,63 @@ _EXCLUDE_INCIDENTS = """
 """
 
 
-def _same_hour_band() -> str:
-    """SQL IN-list for the current UTC hour +/- 1, wraparound, zero-padded.
+def _utcnow() -> datetime:
+    """Naive UTC now: the clock the baseline windows and freshness use."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _iso_ms(dt: datetime) -> str:
+    """`dt` as strftime('%Y-%m-%dT%H:%M:%f') would write it."""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
+
+
+def _same_hour_ranges(now: datetime) -> list[tuple[str, str]]:
+    """[lo, hi) timestamp ranges of the same-hour baseline: on today's weekday
+    in each of the last five weeks, the current UTC hour and the hours either
+    side of it, clipped to the last 28 days and to 10 minutes ago.
 
     P1c-10: an exact-hour match over a 28-day same-weekday window yields only
-    ~4 samples (one per matching weekday) — too thin for a stable stddev. A
-    +/-1-hour band roughly triples that to ~12. The three hours are computed
-    here from wall-clock integers, not user input, so interpolating them
-    directly into the query string is injection-safe.
+    ~4 samples (one per matching weekday) -- too thin for a stable stddev. A
+    +/-1-hour band roughly triples that to ~12. The band wraps the hour but
+    stays on the same weekday (at 00:xx it is 00, 01 and 23 of that day), as
+    the old strftime('%w'/'%H') filter did.
+
+    Each range is read off the (server_id, time) index. Testing strftime of
+    every row instead walked all 28 days to keep 15 hours of them. Bounds are
+    strings in the stored format and compare as strings, as the 28-day /
+    10-minute cutoffs always have; an hour bound is written without a
+    fraction ('T09:00:00') so a row stamped exactly 'T09:00:00' still sorts
+    inside its hour. Rows are stored in UTC, so the string's hour is the
+    UTC hour.
     """
-    h = datetime.now(timezone.utc).hour
-    hours = ((h - 1) % 24, h, (h + 1) % 24)
-    return ", ".join(f"'{x:02d}'" for x in hours)
+    lower = _iso_ms(now - timedelta(days=28))
+    upper = _iso_ms(now - timedelta(minutes=10))
+    hours = sorted({(now.hour + d) % 24 for d in (-1, 0, 1)})
+    ranges: list[tuple[str, str]] = []
+    for week in range(5):
+        day = (now - timedelta(days=7 * week)).replace(hour=0, minute=0, second=0,
+                                                         microsecond=0)
+        for h in hours:
+            lo = max((day + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S"), lower)
+            hi = min((day + timedelta(hours=h + 1)).strftime("%Y-%m-%dT%H:%M:%S"), upper)
+            if lo >= hi:
+                continue
+            if ranges and ranges[-1][1] == lo:
+                ranges[-1] = (ranges[-1][0], hi)
+            else:
+                ranges.append((lo, hi))
+    return ranges
 
 
-# Same hour (+/- 1h band), same day-of-week, last 4 weeks
+def _ranges_cte(ranges: list[tuple[str, str]]) -> str:
+    return "WITH ranges(lo, hi) AS (VALUES " + ", ".join(["(?, ?)"] * len(ranges)) + ")"
+
+
+# Same hour (+/- 1h band), same day-of-week, last 4 weeks: the rows inside
+# _same_hour_ranges(), one index range read per range. `{ranges_cte}` binds
+# the ranges first, then each {extra_where} takes its server_id.
 _BASELINE_SAME_HOUR_DOW = """
+{ranges_cte}
 SELECT AVG(val) as mean,
        CASE WHEN COUNT(*) > 1
             THEN SQRT(SUM((val - avg_sub.avg_val) * (val - avg_sub.avg_val)) / (COUNT(*) - 1))
@@ -161,20 +197,14 @@ SELECT AVG(val) as mean,
        COUNT(*) as cnt
 FROM (
     SELECT {value_col} as val
-    FROM {table}
-    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
-      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
-      AND strftime('%w', """ + _TS + """) = strftime('%w', 'now')
-      AND strftime('%H', """ + _TS + """) IN ({hour_band})
+    FROM ranges CROSS JOIN {table}
+    WHERE {time_col} >= ranges.lo AND {time_col} < ranges.hi
       {extra_where}""" + _EXCLUDE_INCIDENTS + """
 ) sub
 CROSS JOIN (
     SELECT AVG({value_col}) as avg_val
-    FROM {table}
-    WHERE {time_col} >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
-      AND {time_col} < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
-      AND strftime('%w', """ + _TS + """) = strftime('%w', 'now')
-      AND strftime('%H', """ + _TS + """) IN ({hour_band})
+    FROM ranges CROSS JOIN {table}
+    WHERE {time_col} >= ranges.lo AND {time_col} < ranges.hi
       {extra_where}""" + _EXCLUDE_INCIDENTS + """
 ) avg_sub
 """
@@ -564,7 +594,7 @@ def _is_stale(ts) -> bool:
         return False
     if when.tzinfo is not None:
         when = when.astimezone(timezone.utc).replace(tzinfo=None)
-    age = datetime.now(timezone.utc).replace(tzinfo=None) - when
+    age = _utcnow() - when
     return age.total_seconds() > _max_current_age_seconds()
 
 
@@ -650,9 +680,11 @@ def _query_baseline(conn, config: dict, server_id: str):
         params = tuple([server_id] * n)
         return conn.execute(q, params).fetchone()
     elif config["baseline_type"] == "same_hour":
-        query = _BASELINE_SAME_HOUR_DOW.format(hour_band=_same_hour_band(), **config)
-        # {extra_where} is inlined twice in the template
-        return conn.execute(query, (server_id, server_id)).fetchone()
+        ranges = _same_hour_ranges(_utcnow())
+        query = _BASELINE_SAME_HOUR_DOW.format(ranges_cte=_ranges_cte(ranges), **config)
+        # the ranges, then {extra_where} (inlined twice in the template)
+        params = [b for r in ranges for b in r] + [server_id, server_id]
+        return conn.execute(query, params).fetchone()
     else:  # 24h
         query = _BASELINE_24H.format(**config)
         return conn.execute(query, (server_id, server_id)).fetchone()
