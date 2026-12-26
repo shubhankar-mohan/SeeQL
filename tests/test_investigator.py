@@ -9,7 +9,7 @@ path is mocked.
 
 import json
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -180,6 +180,15 @@ class TestPhase1Triage:
 # ---------------------------------------------------------------------------
 
 class TestPhase2:
+    @pytest.fixture(autouse=True)
+    def scheduler(self, monkeypatch):
+        """Phase 3 runs on the scheduler; without one the investigation
+        completes after Phase 2 (see test_investigation_lifecycle.py)."""
+        import scheduler.runner as runner
+        sched = MagicMock()
+        monkeypatch.setattr(runner, "_scheduler_instance", sched)
+        return sched
+
     def _seed_correlator_signal(self, conn, server_id="srv1"):
         """Seed a missing-index signal so Phase 1 proceeds to Phase 2."""
         conn.execute(
@@ -226,7 +235,7 @@ class TestPhase2:
         assert any(f["phase"] == 1 and f["kind"] == "correlation" for f in findings)
         assert any(f["phase"] == 2 for f in findings)
 
-    def test_phase2_schedules_phase3_on_low_confidence(self, mon_db_ctx):
+    def test_phase2_schedules_phase3_on_low_confidence(self, mon_db_ctx, scheduler):
         conn, _ = mon_db_ctx
         self._seed_correlator_signal(conn)
         _, inv_id = _seed_alert_and_investigation()
@@ -249,6 +258,7 @@ class TestPhase2:
         assert inv["status"] == "phase3"
         assert inv["ended_at"] is None    # still running
         assert inv["phase3_next_run_at"] is not None
+        assert scheduler.add_job.call_args.kwargs["id"] == f"investigation:{inv_id}:phase3"
 
     def test_phase2_llm_unavailable_falls_back(self, mon_db_ctx):
         conn, _ = mon_db_ctx

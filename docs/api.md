@@ -110,6 +110,10 @@ Webhook-triggered root-cause investigations (see `webhooks:` and
 `investigator:` in `settings.yaml`). An inbound alert creates an
 `investigations` row and runs a 3-phase pipeline: zero-query triage,
 budgeted LLM tool calls, then continuous sampling with a load guard.
+Sampling (Phase 3) runs on the scheduler; a server started with
+`--no-scheduler` completes its investigations after Phase 2. Each server
+runs at most `investigator.max_concurrent_per_server` investigations at a
+time (`429` beyond that).
 
 | Method | Path | Description |
 |--------|------|-------------|
