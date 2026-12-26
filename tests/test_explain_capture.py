@@ -1,4 +1,4 @@
-"""explain_capture collector: bounded waits on metadata locks.
+"""explain_capture collector: bounded waits and single-statement EXPLAINs.
 
 The MySQL connection is a fake that records statements; everything else
 (collector, query building, the sample-text guard) is the real code.
@@ -106,3 +106,28 @@ class TestMetadataLockWait:
         ExplainCaptureCollector().collect(_now(), _ctx(conn))
         assert len(conn.explains()) == 3
 
+
+class TestSingleStatementOnly:
+    @pytest.mark.parametrize("sample", [
+        "SELECT 1; SET GLOBAL read_only = 1",
+        "SELECT * FROM t WHERE id = 1;DROP TABLE t",
+        "SELECT * FROM t WHERE note = 'x'; SELECT 2",
+        "WITH c AS (SELECT 1) SELECT * FROM c; DO SLEEP(5);",
+    ])
+    def test_sample_with_a_second_statement_is_not_explained(self, sample):
+        conn = _Conn([_query(0, sample)])
+        data = ExplainCaptureCollector().collect(_now(), _ctx(conn))
+        assert conn.explains() == []
+        assert data == {"explain_captures": []}
+
+    @pytest.mark.parametrize("sample", [
+        "SELECT * FROM t WHERE id = 1",
+        "SELECT * FROM t WHERE id = 1;",
+        "SELECT * FROM t WHERE id = 1 ;  \n",
+    ])
+    def test_single_statement_is_explained(self, sample):
+        conn = _Conn([_query(0, sample)])
+        data = ExplainCaptureCollector().collect(_now(), _ctx(conn))
+        assert len(conn.explains()) == 1
+        assert ";" not in conn.explains()[0]
+        assert len(data["explain_captures"]) == 1

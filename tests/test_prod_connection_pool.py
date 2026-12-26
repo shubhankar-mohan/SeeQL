@@ -253,3 +253,29 @@ class TestPoolConnectionOptions:
         assert prod.get("max_execution_time_ms") == 10000
         assert prod.get("read_timeout") == 30
         assert prod.get("write_timeout") == 30
+
+
+class TestSingleStatementConnections:
+    """mysql-connector 9.x sends CLIENT_MULTI_STATEMENTS by default, so
+    ``EXPLAIN ... SELECT 1; SET GLOBAL read_only = 1`` would run both
+    statements. The monitored-MySQL pool must not ask for it."""
+
+    def test_pool_config_disables_multi_statements(self):
+        from mysql.connector.constants import ClientFlag
+        kwargs = TestPoolConnectionOptions()._create_pool_kwargs()
+        assert -ClientFlag.MULTI_STATEMENTS in kwargs["client_flags"]
+
+    @pytest.mark.parametrize("impl", ["pure", "cext"])
+    def test_connection_built_from_pool_config_lacks_the_flag(self, impl):
+        from mysql.connector.constants import ClientFlag
+        if impl == "pure":
+            from mysql.connector.connection import MySQLConnection as cls
+        else:
+            cls = pytest.importorskip("mysql.connector.connection_cext").CMySQLConnection
+        kwargs = TestPoolConnectionOptions()._create_pool_kwargs()
+        for pool_arg in ("pool_name", "pool_size", "pool_reset_session"):
+            kwargs.pop(pool_arg, None)
+        cnx = cls()                 # not connected; config() only records options
+        cnx.config(**kwargs)
+        assert not cnx.client_flags & ClientFlag.MULTI_STATEMENTS
+        assert cnx.client_flags & ClientFlag.MULTI_RESULTS

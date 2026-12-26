@@ -26,7 +26,7 @@ from typing import Generator
 
 import mysql.connector
 from mysql.connector import errors as mysql_errors, pooling
-from mysql.connector.constants import DEFAULT_CONFIGURATION as _CONNECTOR_OPTIONS
+from mysql.connector.constants import ClientFlag, DEFAULT_CONFIGURATION as _CONNECTOR_OPTIONS
 
 from config import get_config, get_mon_db_config
 
@@ -101,6 +101,10 @@ class ConnectionManager:
             "password": db_config["password"],
             "database": db_config.get("database"),
             "connect_timeout": connect_timeout,
+            # One statement per execute(). The connector asks for
+            # CLIENT_MULTI_STATEMENTS by default, which would let SQL text
+            # such as "SELECT 1; SET GLOBAL ..." run its second statement.
+            "client_flags": [-ClientFlag.MULTI_STATEMENTS],
         }
         # Socket timeouts so a hung server cannot block a collector thread
         # forever (connector 9.x; older versions don't know the options).

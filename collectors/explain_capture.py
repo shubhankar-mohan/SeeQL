@@ -11,6 +11,8 @@ queries by total time. This gives the LLM agent the ability to:
 Safety:
     - Uses EXPLAIN only (read-only, never executes the query)
     - Skips DDL, DML, and non-SELECT statements
+    - Skips sample text holding more than one statement (the monitored-MySQL
+      pool also disables multi-statement execution)
     - Stops for the cycle after one EXPLAIN times out on a metadata lock
     - Truncates large plans to 64KB
     - Has its own error handling per query
@@ -48,6 +50,19 @@ class _LockWaitTimeout(Exception):
     """An EXPLAIN gave up waiting for a metadata lock."""
 
 
+def _single_statement(sql_text: str) -> str | None:
+    """The statement without a trailing ';', or None if the text holds more
+    than one statement. Any other ';' counts, even inside a quoted literal:
+    skipping one EXPLAIN is cheaper than parsing quotes and comments well
+    enough to be sure."""
+    sql = sql_text.strip()
+    if sql.endswith(";"):
+        sql = sql[:-1].rstrip()
+    if ";" in sql:
+        return None
+    return sql
+
+
 class ExplainCaptureCollector(BaseCollector):
     """Captures EXPLAIN JSON for top-N expensive queries."""
 
@@ -83,6 +98,13 @@ class ExplainCaptureCollector(BaseCollector):
                 # Only EXPLAIN SELECT/WITH statements
                 normalized = sql_text.strip().upper()
                 if not normalized.startswith(_EXPLAINABLE_PREFIXES):
+                    continue
+                sql_text = _single_statement(sql_text)
+                if sql_text is None:
+                    logger.debug(
+                        "skipping EXPLAIN for %s — sample text holds more than one statement",
+                        (q.get("digest") or "?")[:16],
+                    )
                     continue
 
                 schema_name = q.get("schema_name")
