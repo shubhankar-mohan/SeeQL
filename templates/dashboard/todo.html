@@ -179,15 +179,17 @@
                         <div x-show="open" x-transition class="mt-2 pt-2 border-t border-dashed border-pen/20 space-y-2">
                             <!-- Frequency trend chart -->
                             <div class="bg-paper border border-dashed border-erased p-2 wobbly-sm" style="position: relative; height: 120px;">
-                                <canvas id="freq-{{ q.digest[:8] }}"></canvas>
+                                <canvas id="freq-{{ loop.index }}"></canvas>
                             </div>
                             <script>
                                 (function() {
-                                    fetch('/api/v1/queries/{{ q.digest }}/frequency?range=24h')
+                                    {#- Stored values reach a script only through tojson. -#}
+                                    var digest = {{ q.digest|tojson }};
+                                    fetch('/api/v1/queries/' + encodeURIComponent(digest) + '/frequency?range=24h')
                                         .then(r => r.json())
                                         .then(data => {
                                             if (!data.length) return;
-                                            SeeQL.createChart('freq-{{ q.digest[:8] }}', {
+                                            SeeQL.createChart({{ ('freq-' ~ loop.index)|tojson }}, {
                                                 type: 'bar',
                                                 data: {
                                                     labels: data.map(d => SeeQL.formatTime(d.hour)),
