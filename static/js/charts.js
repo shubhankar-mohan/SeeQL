@@ -11,6 +11,15 @@ window.SeeQL = window.SeeQL || {};
 SeeQL._charts = {};
 
 /**
+ * Add the server picked in the selector (SeeQL.server, set by base.html) to
+ * an API URL, so a chart shows the same server as the page around it.
+ */
+SeeQL.withServer = function (url) {
+    if (!SeeQL.server) return url;
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'server=' + encodeURIComponent(SeeQL.server);
+};
+
+/**
  * Default Chart.js options matching the hand-drawn aesthetic.
  */
 SeeQL.defaultChartOptions = function () {

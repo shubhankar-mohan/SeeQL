@@ -461,9 +461,16 @@ grants are sufficient. Live tool calls (`run_explain`, `get_live_*`)
 execute `EXPLAIN` or read-only `performance_schema`/`information_schema`
 queries only.
 
-**What's the performance overhead on the target MySQL?** Roughly 80 queries
-per 5-minute medium loop, 4 quick queries per 30-second fast loop. On any
-production workload this is unmeasurable.
+**What's the performance overhead on the target MySQL?** Each 30-second
+fast loop runs 4 small `performance_schema`/`information_schema` SELECTs.
+Each collector takes its own pooled connection, and each checkout adds a
+session reset, 3 short `SET`s (connection defaults and SeeQL's session
+limits) and a few protocol pings: about 16 SQL statements and 20
+pings/resets per fast loop in all. The 5-minute medium loop runs about 10
+monitoring queries plus up to `limits.explain_top_n` (default 10)
+`EXPLAIN`s, each after a `USE`: roughly 50-60 SQL statements with the pool
+overhead. All are cheap reads; on any production workload the load is
+unmeasurable.
 
 **Can I run it alongside PMM or other monitoring?** Yes. SeeQL is a
 read-only observer. No port conflicts with Prometheus or Grafana — the

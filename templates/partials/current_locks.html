@@ -27,14 +27,14 @@
                 </td>
                 <td class="px-4 py-2">{{ lock.waiting_pid }}</td>
                 <td class="px-4 py-2">
-                    <div class="truncate max-w-[200px] md:max-w-[300px]" title="{{ lock.waiting_query }}">
-                        {{ lock.waiting_query or '—' }}
+                    <div class="truncate max-w-[200px] md:max-w-[300px]" title="{{ lock.waiting_query|sql }}">
+                        {{ lock.waiting_query|sql or '—' }}
                     </div>
                 </td>
                 <td class="px-4 py-2 font-bold">{{ lock.blocking_pid }}</td>
                 <td class="px-4 py-2 hidden md:table-cell">
-                    <div class="truncate max-w-[200px] md:max-w-[300px]" title="{{ lock.blocking_query }}">
-                        {{ lock.blocking_query or '—' }}
+                    <div class="truncate max-w-[200px] md:max-w-[300px]" title="{{ lock.blocking_query|sql }}">
+                        {{ lock.blocking_query|sql or '—' }}
                     </div>
                 </td>
                 <td class="px-4 py-2 text-right hidden md:table-cell">{{ lock.blocking_rows_locked }}</td>

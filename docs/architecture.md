@@ -58,7 +58,10 @@ doesn't bite. Benefits:
 - Zero network latency (same VM as the agent)
 - No connection pool, no credentials, no monthly cost
 - WAL mode gives concurrent reads while writing
-- ~1 GB/month at default collection rates; 3–4 GB at 90-day retention
+- ~1 GB/month at default collection rates on a modest schema, more with
+  thousands of tables; `monitoring_db.max_size_mb` caps live data by
+  shortening retention, and the file never shrinks on its own (see
+  [config.md](config.md#retention))
 - The LLM agent runs on the same host and reads the same file
 
 Scale-out path: migrate to ClickHouse or BigQuery when one VM can't
@@ -157,11 +160,11 @@ Plus eight tools the agent can call: `run_explain`, `get_table_schema`,
 ## Anomaly detection & incident replay
 
 Anomaly detection (`alerting/anomaly.py`) runs same-hour-same-weekday
-z-score baselines over 28 days with 24h and all-data fallbacks.
+z-score baselines over 28 days with 24h and 28-day fallbacks.
 Detected anomalies persist to `anomaly_events`. Gap-based clustering
 (`alerting/incidents.py`) groups anomalies within
 `incident_gap_minutes` (default 15) into `incident_windows`, capped at
-`incident_max_duration_minutes` (default 120).
+`incident_max_duration_minutes` (default 120, at most 1440).
 
 `seeql replay` replays a window by assembling a chronological timeline
 from every stored table, then optionally has the LLM narrate the root

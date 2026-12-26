@@ -366,35 +366,30 @@ class TestSlowLoopMaxTablesPerCycle:
     """P1b-7: large-schema guardrail.
 
     The schema-snapshot collector must cap how many tables it fingerprints
-    per cycle, ordering by UPDATE_TIME DESC with NULLS LAST, and it must
-    LOG whatever gets deferred rather than silently dropping it.
+    per cycle, taking them round-robin so every table gets its turn (see
+    tests/test_slow_loop_rotation.py), and log what it is doing.
     """
 
-    def test_cap_tables_by_recency_orders_desc_nulls_last(self):
-        from collectors.slow_loop import _cap_tables_by_recency
+    def test_rotation_takes_the_tables_after_the_last_position(self):
+        from collectors.rotation import TableRotation
 
-        rows = [
-            {"table_schema": "mydb", "table_name": "t_old", "update_time": None},
-            {"table_schema": "mydb", "table_name": "t_new", "update_time": "2025-06-01 00:00:00"},
-            {"table_schema": "mydb", "table_name": "t_mid", "update_time": "2025-03-01 00:00:00"},
-        ]
+        rotation = TableRotation("test")
+        rotation._last["srv"] = ("mydb", "b")      # skip the persisted lookup
+        tables = [("mydb", "d"), ("mydb", "a"), ("mydb", "c"), ("mydb", "b")]
 
-        selected, deferred = _cap_tables_by_recency(rows, max_tables=2)
+        selected, position = rotation.select("srv", tables, 2)
+        assert selected == [("mydb", "c"), ("mydb", "d")]
+        assert position == ("mydb", "d")
 
-        assert selected == [("mydb", "t_new"), ("mydb", "t_mid")], (
-            "must be ordered most-recent-first, with the NULL UPDATE_TIME "
-            "table sorted last rather than winning by missing data"
-        )
-        assert deferred == 1
+        rotation._last["srv"] = position
+        selected, position = rotation.select("srv", tables, 2)
+        assert selected == [("mydb", "a"), ("mydb", "b")]   # wraps around
 
-    def test_cap_tables_by_recency_no_cap_needed(self):
-        from collectors.slow_loop import _cap_tables_by_recency
+    def test_rotation_not_needed_under_the_cap(self):
+        from collectors.rotation import TableRotation
 
-        rows = [{"table_schema": "mydb", "table_name": "t1", "update_time": None}]
-        selected, deferred = _cap_tables_by_recency(rows, max_tables=2000)
-
-        assert selected == [("mydb", "t1")]
-        assert deferred == 0
+        selected, position = TableRotation("test").select("srv", [("mydb", "t1")], 2000)
+        assert selected is None and position is None
 
     def test_table_filter_clause_empty_when_no_tables_selected(self):
         from collectors.slow_loop import _table_filter_clause
@@ -411,11 +406,10 @@ class TestSlowLoopMaxTablesPerCycle:
         assert clause == "AND (TABLE_SCHEMA, TABLE_NAME) IN ((%s, %s), (%s, %s))"
         assert params == ["mydb", "a", "mydb", "b"]
 
-    def test_collect_defers_tables_beyond_cap_and_logs_it(self, monkeypatch, caplog):
-        """3 discovered tables, max_tables_per_cycle=2: only the 2
-        most-recently-changed tables must be fingerprinted/sized/stored,
-        and the 1 deferred table must show up in a WARNING log (not just
-        vanish)."""
+    def test_collect_checks_a_slice_beyond_cap_and_logs_it(self, monkeypatch, caplog):
+        """3 discovered tables, max_tables_per_cycle=2: only 2 tables, in
+        (schema, table) order from the rotation position, must be
+        fingerprinted/sized/stored, and the log must say the rest come next."""
         import logging
         import config as config_module
 
@@ -473,17 +467,19 @@ class TestSlowLoopMaxTablesPerCycle:
 
         collector = SchemaSnapshotCollector()
         collector._initialized.add(ctx.server_id)  # skip real SQLite read
+        collector._rotation._last[ctx.server_id] = None  # no persisted position
 
-        with caplog.at_level(logging.WARNING):
+        with caplog.at_level(logging.INFO):
             data = collector.collect(_utcnow(), ctx)
 
         table_names = {row["table_name"] for row in data["snapshots"]}
         assert table_names == {"t_new", "t_mid"}, (
             f"only the 2 tables under the cap should be processed; got {table_names}"
         )
+        assert data["rotation_position"] == ("mydb", "t_new")
 
-        assert any("deferring 1" in r.message for r in caplog.records), (
-            f"expected a deferred-count WARNING; got: {[r.message for r in caplog.records]}"
+        assert any("the other 1 on the next cycles" in r.message for r in caplog.records), (
+            f"expected a rotation log line; got: {[r.message for r in caplog.records]}"
         )
 
         # SCHEMA_FINGERPRINT, INDEX_FINGERPRINT, and TABLE_SIZES must all

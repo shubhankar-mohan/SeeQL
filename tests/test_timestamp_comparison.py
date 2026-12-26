@@ -98,18 +98,19 @@ def test_rules_query_regression_uses_normalized_compare(tmp_path, monkeypatch):
         import pytest
         pytest.skip("too close to UTC midnight for a deterministic same-day comparison")
 
-    # recent slow (last hour), same calendar date
-    for m in (5, 20, 45):
-        conn.execute("INSERT INTO query_digest_snapshots (snapshot_time,server_id,digest,digest_text,avg_time_sec) "
-                     "VALUES (?, 'default','d1','SELECT 1',0.20)", (_iso(now - timedelta(minutes=m)),))
-    # stale, same calendar date, OUTSIDE the -1 hour window -> must NOT be
-    # bucketed as "recent". Only a buggy raw compare pulls it in.
-    conn.execute("INSERT INTO query_digest_snapshots (snapshot_time,server_id,digest,digest_text,avg_time_sec) "
-                 "VALUES (?, 'default','d1','SELECT 1',0.01)", (_iso(now - timedelta(hours=2)),))
-    # baseline fast, prior days
-    for d in (2, 3, 4, 5):
-        conn.execute("INSERT INTO query_digest_snapshots (snapshot_time,server_id,digest,digest_text,avg_time_sec) "
-                     "VALUES (?, 'default','d1','SELECT 1',0.02)", (_iso(now - timedelta(days=d)),))
+    # Cumulative counters; each snapshot adds 100 executions at `per`.
+    # Baseline fast on prior days (the 5-day-old one is the first snapshot,
+    # so it measures nothing); then a stale same-calendar-date snapshot 2 h
+    # ago, OUTSIDE the -1 hour window, which must NOT be bucketed as "recent"
+    # (only a buggy raw compare pulls it in); then recent slow (last hour).
+    execs, total = 0, 0.0
+    for when, per in ([(now - timedelta(days=d), 0.02) for d in (5, 4, 3, 2)]
+                      + [(now - timedelta(hours=2), 0.01)]
+                      + [(now - timedelta(minutes=m), 0.20) for m in (45, 20, 5)]):
+        execs, total = execs + 100, total + 100 * per
+        conn.execute("INSERT INTO query_digest_snapshots (snapshot_time,server_id,digest,digest_text,"
+                     "exec_count,total_time_sec,avg_time_sec) VALUES (?, 'default','d1','SELECT 1',?,?,?)",
+                     (_iso(when), execs, total, total / execs))
     conn.commit()
 
     import contextlib
@@ -121,7 +122,8 @@ def test_rules_query_regression_uses_normalized_compare(tmp_path, monkeypatch):
 
     alert = rules.evaluate_query_regression({"threshold": 5.0}, "default")
     assert alert is not None
-    # Correct bucketing: recent_avg=0.20 (3 rows), baseline_avg=(4*0.02+0.01)/5=0.018
-    # -> factor ~= 11.11. The buggy raw compare instead mis-buckets the stale
-    # row into "recent" (and excludes it from baseline), giving ~7.6x.
-    assert abs(alert.context["factor"] - 11.11) < 0.5
+    # Correct bucketing: recent_avg=0.20 (3 increases), baseline_avg=
+    # (3*2.0+1.0)/400=0.0175 -> factor ~= 11.4. The buggy raw compare instead
+    # mis-buckets the stale row into "recent" (and excludes it from
+    # baseline), giving 0.1525/0.02 ~= 7.6x.
+    assert abs(alert.context["factor"] - 11.43) < 0.5

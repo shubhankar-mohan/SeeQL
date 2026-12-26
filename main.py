@@ -27,8 +27,13 @@ from pathlib import Path
 from config import get_config
 
 
-def setup_logging():
-    """Configure logging with console + rotating file output."""
+def setup_logging(console_stream=None):
+    """Configure logging with console + rotating file output.
+
+    The console handler writes to stdout unless `console_stream` says
+    otherwise. `seeql mcp` over stdio passes sys.stderr: there stdout is the
+    JSON-RPC channel, and a log line on it is a protocol error for the client.
+    """
     config = get_config()
     log_config = config.get("logging", {})
     level = getattr(logging, log_config.get("level", "INFO").upper(), logging.INFO)
@@ -51,7 +56,7 @@ def setup_logging():
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    console = logging.StreamHandler(sys.stdout)
+    console = logging.StreamHandler(console_stream or sys.stdout)
     console.setFormatter(formatter)
 
     file_handler = logging.handlers.RotatingFileHandler(
@@ -166,6 +171,18 @@ def cmd_once():
     results = run_slow_loop()
     for name, ok in results.items():
         print(f"  {name}: {'✓' if ok else '✗'}")
+
+    # No scheduler here: run retention when the last successful run (by any
+    # process using this monitoring DB) is a day old.
+    from storage.retention import retention_due, run_retention_cleanup
+    print("\n--- Retention ---")
+    if retention_due():
+        results = run_retention_cleanup()
+        failed = [t for t, n in results.items() if n < 0]
+        deleted = sum(n for n in results.values() if n > 0)
+        print(f"  deleted {deleted} rows" + (f"; failed: {', '.join(failed)}" if failed else ""))
+    else:
+        print("  ran less than a day ago, skipped")
 
     print("\nDone.")
 
@@ -558,18 +575,14 @@ def cmd_api(with_scheduler: bool = True):
 
     scheduler = None
     if with_scheduler:
-        from scheduler.runner import create_scheduler, _run_fast, _run_medium, _run_slow
+        from scheduler.runner import create_scheduler, run_startup_tasks
         import scheduler.runner as runner_module
 
         scheduler = create_scheduler()
         runner_module._scheduler_instance = scheduler
 
         logger = logging.getLogger(__name__)
-        logger.info("Running initial collection...")
-        _run_fast()
-        _run_medium()
-        _run_slow()
-        logger.info("Initial collection complete.")
+        run_startup_tasks()
 
         scheduler.start()
         logger.info("Scheduler started alongside API server.")
@@ -587,6 +600,11 @@ def cmd_api(with_scheduler: bool = True):
                 scheduler.shutdown(wait=True)
             except Exception as e:
                 logger.warning(f"Scheduler shutdown error: {e}")
+            # A loop stops waiting for a slow server after 90% of its
+            # interval; that run may still be writing. As `seeql run` does.
+            from scheduler.runner import wait_for_collection
+            if not wait_for_collection(timeout=60):
+                logger.warning("A server's collection was still running at shutdown")
         try:
             from scheduler.runner import _flush_sqlite
             _flush_sqlite()
@@ -722,7 +740,8 @@ def _main_inner():
     # Set it before anything calls get_config().
     if getattr(args, "config", None):
         os.environ["SEEQL_CONFIG"] = args.config
-    setup_logging()
+    stdio_mcp = args.cmd == "mcp" and not getattr(args, "http", False)
+    setup_logging(console_stream=sys.stderr if stdio_mcp else None)
 
     # Legacy flags win if set (with a one-liner deprecation warning)
     legacy = args.check or args.init_db or args.once or args.api or args.api_only

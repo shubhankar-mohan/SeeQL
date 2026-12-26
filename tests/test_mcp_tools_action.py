@@ -110,6 +110,11 @@ class TestTriggerHappyPath:
             "action_tools_enabled": True,
             "allow_trigger": True,
         }):
+            # The trigger only accepts a configured server
+            # (tests/test_mcp_trigger_limits.py).
+            import config.server_registry as server_registry
+            config_module._config["servers"] = {"prod": {"role": "primary"}}
+            monkeypatch.setattr(server_registry, "_registry", None)
             import mcp_server.tools.action as amod
             monkeypatch.setattr(amod, "_default_server", lambda: "prod")
             # Replace run_investigation with a no-op captured.

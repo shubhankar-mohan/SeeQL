@@ -9,6 +9,9 @@ Multi-server: queries use {sid_filter} placeholder which resolves to
 The state builder passes server_id through all query calls.
 """
 
+from alerting.incidents import WINDOW_LOOKBACK
+from api.digest_window import increases, regressions
+
 # --- Current State (last N minutes) ---
 
 TOP_QUERIES_BY_TIME = """
@@ -45,7 +48,7 @@ SELECT COUNT(*) as lock_count,
        MAX(wait_seconds) as max_wait_sec,
        AVG(wait_seconds) as avg_wait_sec
 FROM lock_wait_snapshots
-WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', ?)
+WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
   AND server_id = ?
 """
 
@@ -87,7 +90,7 @@ WHERE snapshot_time = (
     SELECT MAX(snapshot_time) FROM gcp_metric_snapshots WHERE server_id = ?
 )
   AND server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now','-15 minutes')
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
 """
 
 CURRENT_QPS = """
@@ -101,55 +104,45 @@ LIMIT 1
 
 # --- Trend / Changes ---
 
+# The most recent DDL changes only (LIMIT ?), without the DDL text: `since`
+# is the last stored analysis, which can be months back. The total comes
+# from RECENT_DDL_CHANGES_COUNT.
 RECENT_DDL_CHANGES = """
-SELECT detected_at, table_schema, table_name, change_type, new_ddl
+SELECT detected_at, table_schema, table_name, change_type
 FROM ddl_changes
 WHERE detected_at >= ?
   AND server_id = ?
 ORDER BY detected_at DESC
+LIMIT ?
+"""
+
+RECENT_DDL_CHANGES_COUNT = """
+SELECT COUNT(*)
+FROM ddl_changes
+WHERE detected_at >= ?
+  AND server_id = ?
 """
 
 NEW_QUERY_FINGERPRINTS = """
-SELECT DISTINCT digest, digest_text, schema_name
-FROM query_digest_snapshots
-WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-  AND server_id = ?
-  AND digest NOT IN (
-    SELECT DISTINCT digest FROM query_digest_snapshots
-    WHERE datetime(REPLACE(snapshot_time,'T',' ')) < datetime('now', '-1 hour')
-      AND server_id = ?
+SELECT DISTINCT q.digest, q.digest_text, q.schema_name
+FROM query_digest_snapshots q
+WHERE q.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
+  AND q.server_id = ?
+  AND NOT EXISTS (
+    -- +server_id: look up by (digest, snapshot_time), not through all history
+    SELECT 1 FROM query_digest_snapshots p
+    WHERE p.digest = q.digest
+      AND p.snapshot_time < strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
+      AND +p.server_id = ?
   )
 """
 
-QUERY_REGRESSIONS = """
-WITH recent AS (
-    SELECT digest, digest_text, schema_name,
-           AVG(avg_time_sec) as recent_avg,
-           SUM(exec_count) as recent_execs
-    FROM query_digest_snapshots
-    WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-      AND server_id = ?
-    GROUP BY digest
-),
-baseline AS (
-    SELECT digest, AVG(avg_time_sec) as baseline_avg
-    FROM query_digest_snapshots
-    WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
-      AND server_id = ?
-    GROUP BY digest
-)
-SELECT r.digest, r.digest_text, r.schema_name,
-       r.recent_avg, b.baseline_avg,
-       r.recent_avg / NULLIF(b.baseline_avg, 0) as regression_factor,
-       r.recent_execs
-FROM recent r
-JOIN baseline b ON r.digest = b.digest
-WHERE b.baseline_avg > 0
-  AND r.recent_avg / b.baseline_avg >= ?
-  AND r.recent_avg >= ?
-ORDER BY regression_factor DESC
-LIMIT 20
-"""
+# Last hour vs the week before: each window's average is its increase in
+# total time over its increase in executions (api/digest_window.py), not an
+# average of the stored lifetime averages, which barely move. Parameters:
+# server_id, server_id (keeps the text row on that server), threshold,
+# min_recent_avg.
+QUERY_REGRESSIONS = regressions("AND server_id = ?", "AND l.server_id = ?")
 
 RECENT_DEADLOCKS = """
 SELECT snapshot_time, parsed_json
@@ -168,14 +161,15 @@ SELECT AVG(raw_value) as avg_value
 FROM global_status_snapshots g
 WHERE g.variable_name = 'Threads_running'
   AND g.server_id = ?
-  AND datetime(REPLACE(g.snapshot_time,'T',' ')) >= datetime('now','-28 days')
+  AND g.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
   AND strftime('%w', REPLACE(g.snapshot_time,'T',' ')) = strftime('%w','now')
   AND strftime('%H', REPLACE(g.snapshot_time,'T',' ')) = strftime('%H','now')
   AND NOT EXISTS (
     SELECT 1 FROM incident_windows w
     WHERE w.server_id = g.server_id
-      AND datetime(REPLACE(g.snapshot_time,'T',' '))
-          BETWEEN datetime(REPLACE(w.start_time,'T',' ')) AND datetime(REPLACE(w.end_time,'T',' '))
+      AND w.start_time >= strftime('%Y-%m-%dT%H:%M:%f', g.snapshot_time, '""" + WINDOW_LOOKBACK + """')
+      AND g.snapshot_time
+          BETWEEN w.start_time AND w.end_time
   )
 """
 
@@ -184,24 +178,28 @@ SELECT AVG(per_second) as avg_qps
 FROM global_status_snapshots g
 WHERE g.variable_name = 'Queries'
   AND g.server_id = ?
-  AND datetime(REPLACE(g.snapshot_time,'T',' ')) >= datetime('now','-28 days')
+  AND g.snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-28 days')
   AND strftime('%w', REPLACE(g.snapshot_time,'T',' ')) = strftime('%w','now')
   AND strftime('%H', REPLACE(g.snapshot_time,'T',' ')) = strftime('%H','now')
   AND NOT EXISTS (
     SELECT 1 FROM incident_windows w
     WHERE w.server_id = g.server_id
-      AND datetime(REPLACE(g.snapshot_time,'T',' '))
-          BETWEEN datetime(REPLACE(w.start_time,'T',' ')) AND datetime(REPLACE(w.end_time,'T',' '))
+      AND w.start_time >= strftime('%Y-%m-%dT%H:%M:%f', g.snapshot_time, '""" + WINDOW_LOOKBACK + """')
+      AND g.snapshot_time
+          BETWEEN w.start_time AND w.end_time
   )
 """
 
+# Daily average time from the day's counter increases (api/digest_window.py);
+# days with no measured executions are left out. Parameters: digest, server_id.
 QUERY_30D_TREND = """
-SELECT DATE(snapshot_time) as day, AVG(avg_time_sec) as daily_avg
-FROM query_digest_snapshots
-WHERE digest = ?
-  AND server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-30 days')
+SELECT DATE(snapshot_time) as day,
+       SUM(d_total_time_sec) / SUM(d_exec_count) as daily_avg
+FROM (""" + increases(["exec_count", "total_time_sec"],
+                      "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days')",
+                      where="AND digest = ? AND +server_id = ?") + """)
 GROUP BY DATE(snapshot_time)
+HAVING SUM(d_exec_count) > 0
 ORDER BY day ASC
 """
 
@@ -223,17 +221,27 @@ EXPLAIN_FOR_DIGEST = """
 SELECT explain_json, captured_at
 FROM explain_captures
 WHERE digest = ?
-  AND server_id = ?
+  AND +server_id = ?
 ORDER BY captured_at DESC
 LIMIT 1
 """
 
+# The newest stored CREATE TABLE. Most rows carry none (it is stored when the
+# table changes and about once a week), so the newest row alone usually has
+# nothing; a table whose newest row is the 'dropped' marker has no DDL.
 SCHEMA_FOR_TABLE = """
-SELECT create_stmt
-FROM schema_snapshots
-WHERE table_schema = ? AND table_name = ?
-  AND server_id = ?
-ORDER BY snapshot_time DESC
+SELECT s.create_stmt
+FROM schema_snapshots s
+WHERE s.table_schema = ? AND s.table_name = ?
+  AND s.server_id = ?
+  AND s.create_stmt IS NOT NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM schema_snapshots d
+      WHERE d.table_schema = s.table_schema AND d.table_name = s.table_name
+        AND d.server_id = s.server_id AND d.snapshot_time > s.snapshot_time
+        AND d.schema_hash = 'dropped'
+  )
+ORDER BY s.snapshot_time DESC
 LIMIT 1
 """
 
@@ -243,8 +251,8 @@ SELECT * FROM (
            rows_examined, rows_sent
     FROM query_digest_snapshots
     WHERE digest = ?
-      AND server_id = ?
-      AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', ?)
+      AND +server_id = ?
+      AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
     ORDER BY snapshot_time DESC
     LIMIT 2000
 )
@@ -275,17 +283,23 @@ RECENT_ANALYSES = """
 SELECT analyzed_at, analysis_type, severity, findings, recommendations
 FROM agent_analyses
 WHERE server_id = ?
-  AND datetime(REPLACE(analyzed_at,'T',' ')) >= datetime('now', ?)
+  AND analyzed_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
 ORDER BY analyzed_at DESC
 LIMIT ?
 """
 
+# Candidate rows for search_slow_log, slowest first. The tool keeps only
+# rows whose REDACTED text contains the keyword (agent.tools), so this is a
+# prefilter: pass a LIKE pattern (backslash-escaped) to narrow the candidates
+# when every redacted match is also a raw match, or NULL to read the
+# slowest rows of the window. The last parameter bounds the scan.
 SEARCH_SLOW_LOG = """
 SELECT snapshot_time, user, host, query_time_sec, lock_time_sec,
        rows_sent, rows_examined, sql_text
 FROM slow_query_log
 WHERE server_id = ?
-  AND sql_text LIKE ?
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', ?)
+  AND (?3 IS NULL OR sql_text LIKE ?3 ESCAPE '\\')
 ORDER BY query_time_sec DESC
 LIMIT ?
 """
@@ -297,20 +311,20 @@ SELECT MAX(CAST(raw_value AS REAL)) as peak_threads
 FROM global_status_snapshots
 WHERE variable_name = 'Threads_running'
   AND server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 day')
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 day')
 """
 
 LONGEST_LOCK_24H = """
 SELECT MAX(wait_seconds) as longest_wait_sec, COUNT(*) as total_lock_events
 FROM lock_wait_snapshots
 WHERE server_id = ?
-  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 day')
+  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 day')
 """
 
 PREVIOUS_RECOMMENDATIONS = """
 SELECT analyzed_at, severity, recommendations
 FROM agent_analyses
-WHERE datetime(REPLACE(analyzed_at,'T',' ')) >= datetime('now', '-1 day')
+WHERE analyzed_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 day')
   AND server_id = ?
   AND recommendations IS NOT NULL
   AND recommendations != '""'

@@ -15,6 +15,11 @@ APScheduler fires `phase3_sample(investigation_id)` on a DateTrigger every
     6. Check clearance condition for the alert's alert_type.
     7. Reschedule next tick OR transition to completed / time_capped.
 
+Every status write is skipped once the investigation is terminal, and the
+next tick is scheduled only after a write that went through: an abort that
+lands while a tick runs (e.g. during its MySQL queries) ends the chain
+instead of being overwritten by the tick's own status.
+
 All MySQL queries are read-only with a SET SESSION MAX_EXECUTION_TIME
 guard so a pathological server can't hang the sampler.
 """
@@ -94,11 +99,12 @@ def phase3_sample(investigation_id: int) -> dict:
     # Load-guard
     current_threads = threads_running_from_snapshot(inv["server_id"])
     if current_threads is not None and current_threads > load_guard_threshold:
-        _transition(
+        if not _transition(
             investigation_id,
             status="load_guard_paused",
             phase3_next_run_at=_iso(_now() + timedelta(seconds=load_guard_pause)),
-        )
+        ):
+            return _stopped(investigation_id)
         _reschedule(investigation_id, load_guard_pause)
         return {
             "status": "load_guard_paused",
@@ -106,17 +112,19 @@ def phase3_sample(investigation_id: int) -> dict:
             "threshold": load_guard_threshold,
         }
     # If we were paused and the load cleared, resume as phase3.
-    if inv["status"] == "load_guard_paused":
-        _transition(investigation_id, status="phase3")
+    if inv["status"] == "load_guard_paused" and not _transition(investigation_id,
+                                                                status="phase3"):
+        return _stopped(investigation_id)
 
     # Budget check
     used = queries_used_in_last_minute(investigation_id)
     if used >= query_budget:
         # Skip this tick, try again after the interval.
-        _transition(
+        if not _transition(
             investigation_id,
             phase3_next_run_at=_iso(_now() + timedelta(seconds=interval_s)),
-        )
+        ):
+            return _stopped(investigation_id)
         _reschedule(investigation_id, interval_s)
         return {"status": "budget_skipped", "used": used, "cap": query_budget}
 
@@ -144,12 +152,13 @@ def phase3_sample(investigation_id: int) -> dict:
         return {"status": "completed", "reason": "cleared", "alert_type": alert_type}
 
     # Continue — reschedule
-    _transition(
+    if not _transition(
         investigation_id,
         status="phase3",
         phase3_next_run_at=_iso(_now() + timedelta(seconds=interval_s)),
         query_count_total=(inv["query_count_total"] or 0) + sampled.get("query_count", 0),
-    )
+    ):
+        return _stopped(investigation_id)
     _reschedule(investigation_id, interval_s)
     return {"status": "sampled", "queries": sampled.get("query_count", 0)}
 
@@ -381,6 +390,7 @@ def _cleared_high_cpu(server_id: str, clearance: dict) -> bool:
                 """
                 SELECT value FROM gcp_metric_snapshots
                 WHERE server_id = ? AND metric_name LIKE '%cpu%'
+                  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
                 ORDER BY snapshot_time DESC LIMIT 1
                 """,
                 (server_id,),
@@ -404,7 +414,7 @@ def _cleared_threads(current_threads: int | None, server_id: str) -> bool:
                 FROM global_status_snapshots
                 WHERE server_id = ?
                   AND variable_name = 'Threads_running'
-                  AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
+                  AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
                 """,
                 (server_id,),
             ).fetchone()
@@ -553,11 +563,23 @@ def _load_inv(investigation_id: int) -> dict | None:
         return None
 
 
-def _transition(investigation_id: int, **fields) -> None:
+def _transition(investigation_id: int, **fields) -> bool:
+    """Write `fields` unless the investigation is already terminal (aborted
+    while this tick ran). False only when no open row matched; a failed
+    write is logged and treated as still open."""
     try:
-        writer.update_investigation(investigation_id, **fields)
+        return writer.update_investigation(investigation_id, only_open=True, **fields) > 0
     except Exception as e:
         logger.warning(f"_transition({investigation_id}, {fields}): {e}")
+        return True  # unknown: carry on, as before the guard
+
+
+def _stopped(investigation_id: int) -> dict:
+    """Result of a tick that found its investigation closed under it."""
+    inv = _load_inv(investigation_id)
+    status = inv["status"] if inv else "missing"
+    logger.info(f"phase3_sample({investigation_id}): {status} during the tick, stopping")
+    return {"status": status}
 
 
 def _terminate(
@@ -566,7 +588,8 @@ def _terminate(
     fields: dict = {"status": status, "ended_at": _iso(_now())}
     if abort_reason:
         fields["abort_reason"] = abort_reason
-    _transition(investigation_id, **fields)
+    if not _transition(investigation_id, **fields):
+        return
 
     # Final finding row so operators can see why we stopped.
     try:
@@ -580,6 +603,17 @@ def _terminate(
         }])
     except Exception as e:
         logger.debug(f"_terminate finding failed: {e}")
+
+    # This write closed the row, so this tick is the one completion that
+    # sends the findings (a Phase 1/2 completion would have closed it first).
+    if status == "completed":
+        try:
+            from alerting.investigator import dispatch_phase3_findings
+            digests = _suspect_digests(investigation_id)
+            dispatch_phase3_findings(investigation_id, note,
+                                     digest=digests[0] if digests else None)
+        except Exception as e:
+            logger.warning(f"phase 3 findings of {investigation_id} not sent: {e}")
 
 
 def _reschedule(investigation_id: int, delay_seconds: int) -> None:
@@ -612,9 +646,18 @@ def _reschedule(investigation_id: int, delay_seconds: int) -> None:
 
 def sweep_stale_investigations(max_age_minutes: int = 10) -> int:
     """
-    On scheduler startup, mark any non-terminal investigation that started
-    more than `max_age_minutes` ago as aborted. Without this, a process
-    restart would leave them forever in phase1/phase2/phase3.
+    On scheduler startup, before the scheduler runs anything, mark as
+    aborted every investigation in Phase 3 ('phase3' / 'load_guard_paused'),
+    whatever its age, and any other non-terminal one that started more than
+    `max_age_minutes` ago. Without this, a process restart would leave them
+    forever in phase1/phase2/phase3, each holding one of its server's
+    `max_concurrent_per_server` slots.
+
+    Phase 3 ticks are jobs in this scheduler's in-memory store, so none
+    survives a restart, and only a process with a scheduler leaves a row in
+    Phase 3 (without one, the investigator completes after Phase 2). A
+    Phase 1/2 row may still be running on a thread in another process (the
+    API-only server, the MCP sidecar), so those keep the age rule.
     """
     cutoff = _iso(_now() - timedelta(minutes=max_age_minutes))
     aborted = 0
@@ -623,8 +666,8 @@ def sweep_stale_investigations(max_age_minutes: int = 10) -> int:
             rows = conn.execute(
                 """
                 SELECT id FROM investigations
-                WHERE status NOT IN ('completed', 'aborted')
-                  AND started_at < ?
+                WHERE status IN ('phase3', 'load_guard_paused')
+                   OR (status NOT IN ('completed', 'aborted') AND started_at < ?)
                 """,
                 (cutoff,),
             ).fetchall()
@@ -635,13 +678,8 @@ def sweep_stale_investigations(max_age_minutes: int = 10) -> int:
 
     for inv_id in ids:
         try:
-            writer.update_investigation(
-                inv_id,
-                status="aborted",
-                abort_reason="scheduler_restart",
-                ended_at=_iso(_now()),
-            )
-            aborted += 1
+            aborted += writer.abort_investigation(inv_id, "scheduler_restart",
+                                                  ended_at=_iso(_now()))
         except Exception as e:
             logger.warning(f"sweep: abort of {inv_id} failed: {e}")
 

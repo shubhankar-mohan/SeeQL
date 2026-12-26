@@ -16,7 +16,7 @@ import logging
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from collectors.base import BaseCollector
+from collectors.base import BaseCollector, run_collectors
 from collectors import queries
 from config import get_excluded_schemas_sql, get_limits
 from parsers.global_status import GlobalStatusDeltaCalculator
@@ -284,7 +284,4 @@ def run_medium_loop(ctx: ServerContext | None = None) -> dict[str, bool]:
     register as soon as ``gcp.project_id`` becomes available — config may be
     loaded, overridden, or env-substituted after this module is imported.
     """
-    results = {}
-    for collector in _build_medium_collectors():
-        results[collector.name] = collector.run(ctx)
-    return results
+    return run_collectors(_build_medium_collectors(), ctx)

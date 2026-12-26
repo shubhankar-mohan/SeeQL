@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from agent.state_builder import build_state_report
 from agent.tools import TOOL_DEFINITIONS, execute_tool
 from agent.prompts import SYSTEM_PROMPT, ROUTINE_ANALYSIS_PROMPT, INCIDENT_ANALYSIS_PROMPT, INCIDENT_TRIGGERS
+from agent.prompt_safety import one_line
 from config import get_config
 from storage import writer
 from storage.connection import get_mon_reader
@@ -38,6 +39,50 @@ for tool in TOOL_DEFINITIONS:
             "required": required,
         }
     GEMINI_TOOL_DEFINITIONS.append(gemini_td)
+
+# Prompt caching for the Claude backends (Anthropic API and Vertex AI). Each
+# tool round re-sends the tools, the system prompt and the whole conversation;
+# without cache_control markers every one of those requests paid the full
+# input price. Three breakpoints (the API allows four): the last tool
+# definition, the system prompt, and the newest message (moved forward each
+# round; see _with_cache_breakpoint). The markers are plain keys on request
+# dicts, which the anthropic SDK sends as-is (its TypedDicts have declared
+# cache_control since prompt caching went GA). Gemini and OpenAI cache
+# repeated prefixes on their own and need no markers.
+_CACHE_CONTROL = {"type": "ephemeral"}
+
+CLAUDE_TOOL_DEFINITIONS = [
+    *TOOL_DEFINITIONS[:-1],
+    {**TOOL_DEFINITIONS[-1], "cache_control": _CACHE_CONTROL},
+]
+
+
+def _claude_system(system_prompt: str) -> list[dict]:
+    """The system prompt as one cacheable text block."""
+    return [{"type": "text", "text": system_prompt, "cache_control": _CACHE_CONTROL}]
+
+
+def _with_cache_breakpoint(messages: list[dict]) -> list[dict]:
+    """A copy of `messages` whose newest message ends with a cache breakpoint.
+
+    The stored conversation is not changed, so markers never pile up on older
+    messages: each request carries exactly one, on its last block. The next
+    round's request finds the entry this one wrote, since a round adds only
+    a few blocks (well inside the API's 20-block lookback).
+    """
+    if not messages:
+        return messages
+    last = messages[-1]
+    content = last.get("content")
+    if isinstance(content, str) and content:
+        blocks = [{"type": "text", "text": content}]
+    elif isinstance(content, list) and content and isinstance(content[-1], dict):
+        blocks = list(content)
+    else:
+        return messages
+    blocks[-1] = {**blocks[-1], "cache_control": _CACHE_CONTROL}
+    return [*messages[:-1], {**last, "content": blocks}]
+
 
 # OpenAI / OpenAI-compatible tool definitions (converted from Anthropic format)
 OPENAI_TOOL_DEFINITIONS = [
@@ -98,7 +143,8 @@ def build_system_prompt(server_id: str | None = None) -> str:
         else "a MySQL server (managed or self-hosted)"
     )
 
-    return SYSTEM_PROMPT.format(mysql_version=version, platform=platform)
+    # The version string comes from the monitored server: keep it on one line.
+    return SYSTEM_PROMPT.format(mysql_version=one_line(version, 80), platform=platform)
 
 
 def run_analysis(analysis_type: str = "routine", trigger_type: str | None = None,
@@ -152,7 +198,7 @@ def run_analysis(analysis_type: str = "routine", trigger_type: str | None = None
             tt = trigger_type or "default"
             instructions = INCIDENT_TRIGGERS.get(tt, INCIDENT_TRIGGERS["default"])
             user_msg = INCIDENT_ANALYSIS_PROMPT.format(
-                trigger_type=tt.replace("_", " ").title(),
+                trigger_type=one_line(tt.replace("_", " ").title()),
                 trigger_instructions=instructions,
                 state_report=state_md,
             )
@@ -414,17 +460,96 @@ def _create_with_retry(fn, *, attempts: int = 3):
             time.sleep(delay)
 
 
-# Appended as a final user turn when a loop exhausts max_rounds while the
-# model is still calling tools (P1-5), with tool-calling disabled for that
-# one call so the model is forced to summarize instead of asking for more.
+# Appended as a final user turn when a loop exhausts max_rounds or the
+# tool-result budget while the model is still calling tools (P1-5), with
+# tool-calling disabled for that one call so the model is forced to
+# summarize instead of asking for more.
 _FINALIZE_NUDGE = (
     "Tool budget exhausted. Produce your final structured analysis now from "
     "the evidence gathered. Do not call tools."
 )
 
+# Default for agent.tool_result_budget_chars: the most tool output, in
+# characters (about 4 per token), one analysis may put into its conversation.
+# Every round re-sends all earlier results, so without a cap a model that
+# keeps calling 16 KB snapshot tools grows each request until
+# max_tool_rounds runs out. Six full-size results fit; a typical
+# investigation uses a fraction of it.
+DEFAULT_TOOL_RESULT_BUDGET_CHARS = 100_000
+
+
+def _tool_result_budget_chars(explicit: int | None = None) -> int:
+    """The per-run tool-output budget: `explicit` when given, else
+    agent.tool_result_budget_chars, else the default. A missing, non-numeric
+    or non-positive value falls back to the default."""
+    value = explicit
+    if value is None:
+        try:
+            value = get_config().get("agent", {}).get("tool_result_budget_chars")
+        except Exception:
+            value = None
+    try:
+        value = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_TOOL_RESULT_BUDGET_CHARS
+    return value if value > 0 else DEFAULT_TOOL_RESULT_BUDGET_CHARS
+
+
+class _ToolResultBudget:
+    """Caps the cumulative size of tool results in one analysis.
+
+    The live-tool Budget (alerting.budget) counts calls that reach MySQL;
+    snapshot tools are free there, so nothing bounded how much output they
+    put into the conversation. This counts the characters every tool result
+    adds. The result that crosses the limit is cut to what is left, and every
+    later call gets a short "budget exhausted" result without running. The
+    loops check `exhausted` after each round and go straight to the final,
+    tools-disabled call.
+    """
+
+    def __init__(self, limit_chars: int):
+        self.limit = limit_chars
+        self.used = 0
+
+    @property
+    def exhausted(self) -> bool:
+        return self.used >= self.limit
+
+    def run(self, name: str, args: dict) -> str:
+        if self.exhausted:
+            return self._exhausted_result()
+        result = execute_tool(name, args)
+        if not isinstance(result, str):
+            result = json.dumps(result, default=str)
+        remaining = self.limit - self.used
+        if len(result) > remaining:
+            logger.warning(
+                f"  Tool-result budget ({self.limit} chars) exhausted by {name}; "
+                "ending the tool loop"
+            )
+            result = result[:remaining] + (
+                '\n{"note":"[truncated: the tool-result budget for this analysis '
+                'is exhausted; conclude with what you have]"}'
+            )
+            self.used = self.limit
+        else:
+            self.used += len(result)
+        return result
+
+    def _exhausted_result(self) -> str:
+        return json.dumps({
+            "error": (
+                f"Tool-result budget for this analysis is exhausted ({self.limit} "
+                "characters of tool output already returned). This call was not "
+                "run. Do not call more tools; conclude with what you have."
+            ),
+            "budget_exhausted": True,
+        })
+
 
 def _run_gemini_loop(backend: dict, max_tokens: int, max_rounds: int,
-                      user_msg: str, system_prompt: str = SYSTEM_PROMPT) -> tuple[str, bool, int]:
+                      user_msg: str, system_prompt: str = SYSTEM_PROMPT,
+                      tool_result_budget_chars: int | None = None) -> tuple[str, bool, int]:
     """Run tool-use loop with Gemini via Vertex AI.
 
     Returns (final_text, truncated, total_tool_calls) — `truncated` is True
@@ -437,6 +562,10 @@ def _run_gemini_loop(backend: dict, max_tokens: int, max_rounds: int,
     `system_prompt` defaults to the bare SYSTEM_PROMPT constant so direct
     callers/tests don't have to supply one; `run_analysis`/`run_llm_analysis`
     pass the per-server prompt built by `build_system_prompt` (P3-2).
+
+    Tool output is capped per run (`_ToolResultBudget`, default from
+    agent.tool_result_budget_chars); once it is spent the loop stops calling
+    tools and makes the same final, tools-disabled call as on max_rounds.
     """
     from google import genai
     from google.genai import types
@@ -475,6 +604,8 @@ def _run_gemini_loop(backend: dict, max_tokens: int, max_rounds: int,
     final_text = ""
     truncated = False
     total_tool_calls = 0
+    tool_budget = _ToolResultBudget(_tool_result_budget_chars(tool_result_budget_chars))
+    finalize = False
     for round_num in range(max_rounds):
         logger.info(f"  Agent round {round_num + 1}/{max_rounds}")
         response = _create_with_retry(lambda: client.models.generate_content(
@@ -532,7 +663,7 @@ def _run_gemini_loop(backend: dict, max_tokens: int, max_rounds: int,
             name = fc.name
             args = dict(fc.args) if fc.args else {}
             logger.info(f"  Tool call [{total_tool_calls + 1}]: {name}({json.dumps(args)[:200]})")
-            result = execute_tool(name, args)
+            result = tool_budget.run(name, args)
             total_tool_calls += 1
             # execute_tool() returns a JSON string (see agent/tools.py); hand
             # Gemini the PARSED object instead of a JSON-string-within-a-
@@ -554,12 +685,18 @@ def _run_gemini_loop(backend: dict, max_tokens: int, max_rounds: int,
             )))
 
         contents.append(types.Content(role="user", parts=tool_response_parts))
+        if tool_budget.exhausted:
+            finalize = True
+            break
     else:
-        # Max rounds reached and the model was still calling tools (P1-5):
-        # make one final call with tools disabled so the model summarizes
-        # whatever evidence it already gathered, instead of storing "" or
-        # stale text left over from an earlier round.
         logger.warning(f"  Agent hit max rounds ({max_rounds}) with {total_tool_calls} tool calls")
+        finalize = True
+
+    if finalize:
+        # Max rounds reached or tool-result budget spent while the model was
+        # still calling tools (P1-5): make one final call with tools disabled
+        # so the model summarizes whatever evidence it already gathered,
+        # instead of storing "" or stale text left over from an earlier round.
         contents.append(
             types.Content(role="user", parts=[types.Part.from_text(text=_FINALIZE_NUDGE)])
         )
@@ -628,7 +765,8 @@ def _openai_token_kwargs(model: str, max_tokens: int) -> dict:
 
 
 def _run_openai_loop(backend: dict, max_tokens: int, max_rounds: int, user_msg: str,
-                      system_prompt: str = SYSTEM_PROMPT) -> tuple[str, bool, int]:
+                      system_prompt: str = SYSTEM_PROMPT,
+                      tool_result_budget_chars: int | None = None) -> tuple[str, bool, int]:
     """Tool-use loop for OpenAI and any OpenAI-compatible endpoint.
 
     A `base_url` in the backend points the OpenAI SDK at a compatible server
@@ -639,6 +777,7 @@ def _run_openai_loop(backend: dict, max_tokens: int, max_rounds: int, user_msg: 
     for the shared contract (P1-13 truncated, P1-22 total_tool_calls).
     `system_prompt` defaults to the bare SYSTEM_PROMPT constant; the real
     callers pass the per-server prompt from `build_system_prompt` (P3-2).
+    Tool output is capped per run, as in _run_gemini_loop.
     """
     try:
         from openai import OpenAI
@@ -672,6 +811,8 @@ def _run_openai_loop(backend: dict, max_tokens: int, max_rounds: int, user_msg: 
     final_text = ""
     truncated = False
     total_tool_calls = 0
+    tool_budget = _ToolResultBudget(_tool_result_budget_chars(tool_result_budget_chars))
+    finalize = False
 
     for round_num in range(max_rounds):
         logger.info(f"  Agent round {round_num + 1}/{max_rounds}")
@@ -716,19 +857,25 @@ def _run_openai_loop(backend: dict, max_tokens: int, max_rounds: int, user_msg: 
             except json.JSONDecodeError:
                 args = {}
             logger.info(f"  Tool call [{total_tool_calls + 1}]: {tc.function.name}({json.dumps(args)[:200]})")
-            result = execute_tool(tc.function.name, args)
+            result = tool_budget.run(tc.function.name, args)
             total_tool_calls += 1
             messages.append({
                 "role": "tool",
                 "tool_call_id": tc.id,
-                "content": result if isinstance(result, str) else json.dumps(result),
+                "content": result,
             })
+        if tool_budget.exhausted:
+            finalize = True
+            break
     else:
-        # Max rounds reached and the model was still calling tools (P1-5):
-        # make one final call with tools omitted so the model summarizes
-        # whatever evidence it already gathered, instead of storing "" or
-        # stale text left over from an earlier round.
         logger.warning(f"  Agent hit max rounds ({max_rounds}) with {total_tool_calls} tool calls")
+        finalize = True
+
+    if finalize:
+        # Max rounds reached or tool-result budget spent while the model was
+        # still calling tools (P1-5): make one final call with tools omitted
+        # so the model summarizes whatever evidence it already gathered,
+        # instead of storing "" or stale text left over from an earlier round.
         messages.append({"role": "user", "content": _FINALIZE_NUDGE})
         finalize_response = _create_with_retry(lambda: client.chat.completions.create(
             model=model,
@@ -748,7 +895,8 @@ def _run_openai_loop(backend: dict, max_tokens: int, max_rounds: int, user_msg: 
 
 
 def _run_claude_loop(client, model: str, max_tokens: int, max_rounds: int, user_msg: str,
-                      system_prompt: str = SYSTEM_PROMPT) -> tuple[str, bool, int]:
+                      system_prompt: str = SYSTEM_PROMPT,
+                      tool_result_budget_chars: int | None = None) -> tuple[str, bool, int]:
     """Shared tool-use loop for any Claude client (API or Vertex).
 
     Returns (final_text, truncated, total_tool_calls) — `truncated` is True
@@ -758,21 +906,26 @@ def _run_claude_loop(client, model: str, max_tokens: int, max_rounds: int, user_
     round completes cleanly. `total_tool_calls` is the count of tool calls
     executed across the whole loop (P1-22 telemetry). `system_prompt`
     defaults to the bare SYSTEM_PROMPT constant; the real callers pass the
-    per-server prompt from `build_system_prompt` (P3-2).
+    per-server prompt from `build_system_prompt` (P3-2). Tool output is
+    capped per run, as in _run_gemini_loop.
     """
     messages = [{"role": "user", "content": user_msg}]
     final_text = ""
     truncated = False
     total_tool_calls = 0
+    tool_budget = _ToolResultBudget(_tool_result_budget_chars(tool_result_budget_chars))
+    finalize = False
+    system = _claude_system(system_prompt)
 
     for round_num in range(max_rounds):
         logger.info(f"  Agent round {round_num + 1}/{max_rounds}")
+        request_messages = _with_cache_breakpoint(messages)
         response = _create_with_retry(lambda: client.messages.create(
             model=model,
             max_tokens=max_tokens,
-            system=system_prompt,
-            tools=TOOL_DEFINITIONS,
-            messages=messages,
+            system=system,
+            tools=CLAUDE_TOOL_DEFINITIONS,
+            messages=request_messages,
             temperature=0,
         ))
 
@@ -800,7 +953,7 @@ def _run_claude_loop(client, model: str, max_tokens: int, max_rounds: int, user_
         tool_results = []
         for tool_use in tool_uses:
             logger.info(f"  Tool call [{total_tool_calls + 1}]: {tool_use.name}({json.dumps(tool_use.input)[:200]})")
-            result = execute_tool(tool_use.name, tool_use.input)
+            result = tool_budget.run(tool_use.name, tool_use.input)
             total_tool_calls += 1
             tool_result = {
                 "type": "tool_result",
@@ -815,20 +968,30 @@ def _run_claude_loop(client, model: str, max_tokens: int, max_rounds: int, user_
             tool_results.append(tool_result)
 
         messages.append({"role": "user", "content": tool_results})
+        if tool_budget.exhausted:
+            finalize = True
+            break
     else:
-        # Max rounds reached and the model was still calling tools (P1-5):
-        # make one final call with tool use disabled so the model summarizes
-        # whatever evidence it already gathered, instead of storing "" or
-        # stale text left over from an earlier round.
         logger.warning(f"  Agent hit max rounds ({max_rounds}) with {total_tool_calls} tool calls")
+        finalize = True
+
+    if finalize:
+        # Max rounds reached or tool-result budget spent while the model was
+        # still calling tools (P1-5): make one final call with tool use
+        # disabled so the model summarizes whatever evidence it already
+        # gathered, instead of storing "" or stale text left over from an
+        # earlier round.
         messages.append({"role": "user", "content": _FINALIZE_NUDGE})
+        # Same tools and system as every round (only tool_choice changes), so
+        # this call still reads the tools + system cache.
+        request_messages = _with_cache_breakpoint(messages)
         finalize_response = _create_with_retry(lambda: client.messages.create(
             model=model,
             max_tokens=max_tokens,
-            system=system_prompt,
-            tools=TOOL_DEFINITIONS,
+            system=system,
+            tools=CLAUDE_TOOL_DEFINITIONS,
             tool_choice={"type": "none"},
-            messages=messages,
+            messages=request_messages,
             temperature=0,
         ))
         if finalize_response.stop_reason == "max_tokens":
@@ -1152,6 +1315,7 @@ def run_llm_analysis(
     tool_budget=None,
     max_tool_rounds_override: int | None = None,
     incident_id: int | None = None,
+    system_prompt: str | None = None,
 ) -> dict:
     """
     Public wrapper that dispatches any custom prompt to the configured LLM
@@ -1167,6 +1331,12 @@ def run_llm_analysis(
 
     The webhook investigator passes `tool_budget` (an `alerting.budget.Budget`)
     and a lower `max_tool_rounds_override` so Phase 2 stays bounded.
+
+    system_prompt: the system message to send. Replay passes
+    `agent.prompts.REPLAY_SYSTEM_PROMPT` and the webhook investigator passes
+    `agent.prompts.WEBHOOK_SYSTEM_PROMPT`, so each path gets one output
+    contract. When omitted, the per-server prompt from `build_system_prompt`
+    is used.
 
     incident_id: When set (or when the response self-reports one via
     `### Addresses incident #N` and that self-report passes
@@ -1186,8 +1356,10 @@ def run_llm_analysis(
         server_id = get_server_registry().get_default_server_id()
 
     # Per-server system prompt (P3-2): real MySQL version + platform for
-    # this server_id, instead of the hardcoded constant.
-    system_prompt = build_system_prompt(server_id)
+    # this server_id, instead of the hardcoded constant. Callers with their
+    # own output contract (replay, webhook investigator) pass one in.
+    if system_prompt is None:
+        system_prompt = build_system_prompt(server_id)
 
     from agent.tools import set_current_server, set_current_budget
     try:

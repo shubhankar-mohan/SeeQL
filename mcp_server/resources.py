@@ -12,16 +12,25 @@ URI space (all under the `seeql://` scheme):
   seeql://incidents/{id}/replay.md       → markdown replay
   seeql://state/{server}.md              → current state markdown
   seeql://servers                        → JSON server list
+
+Every resource applies mcp.allowed_servers the way the tools do: lists only
+show allowed servers, and a detail, replay or state resource for another
+server returns an error instead of its content.
 """
 
 import json
 import logging
 
+from mcp_server.safety import MCPSafety, ToolRejected
+
 logger = logging.getLogger(__name__)
 
 
-def register(mcp) -> None:
+def register(mcp, safety: MCPSafety | None = None) -> None:
     """Register every resource handler on the FastMCP instance."""
+    if safety is None:
+        safety = MCPSafety()
+    allowed = safety.allowed_or_none
 
     @mcp.resource(
         "seeql://servers",
@@ -30,7 +39,7 @@ def register(mcp) -> None:
     )
     def servers_resource() -> str:
         from mcp_server.tools.state import _list_servers_impl
-        return json.dumps(_list_servers_impl(), default=str)
+        return json.dumps(_list_servers_impl(allowed()), default=str)
 
     @mcp.resource(
         "seeql://investigations/recent",
@@ -40,7 +49,7 @@ def register(mcp) -> None:
     def investigations_recent_resource() -> str:
         from mcp_server.tools.investigations import _list_investigations_impl
         return json.dumps(
-            _list_investigations_impl(None, None, 20),
+            _list_investigations_impl(None, None, 20, allowed=allowed()),
             default=str,
         )
 
@@ -51,7 +60,11 @@ def register(mcp) -> None:
     )
     def investigation_detail_resource(investigation_id: int) -> str:
         from mcp_server.tools.investigations import _get_investigation_impl
-        return json.dumps(_get_investigation_impl(investigation_id), default=str)
+        try:
+            data = _get_investigation_impl(investigation_id, safety=safety)
+        except ToolRejected as e:
+            data = {"error": str(e)}
+        return json.dumps(data, default=str)
 
     @mcp.resource(
         "seeql://incidents/recent",
@@ -60,7 +73,7 @@ def register(mcp) -> None:
     )
     def incidents_recent_resource() -> str:
         from mcp_server.tools.incidents import _list_incidents_impl
-        return json.dumps(_list_incidents_impl(None, None, 20), default=str)
+        return json.dumps(_list_incidents_impl(None, None, 20, allowed=allowed()), default=str)
 
     @mcp.resource(
         "seeql://incidents/{incident_id}",
@@ -69,7 +82,11 @@ def register(mcp) -> None:
     )
     def incident_detail_resource(incident_id: int) -> str:
         from mcp_server.tools.incidents import _get_incident_impl
-        return json.dumps(_get_incident_impl(incident_id), default=str)
+        try:
+            data = _get_incident_impl(incident_id, safety=safety)
+        except ToolRejected as e:
+            data = {"error": str(e)}
+        return json.dumps(data, default=str)
 
     @mcp.resource(
         "seeql://incidents/{incident_id}/replay.md",
@@ -78,7 +95,10 @@ def register(mcp) -> None:
     )
     def incident_replay_resource(incident_id: int) -> str:
         from mcp_server.tools.replay import _replay_incident_impl
-        data = _replay_incident_impl(incident_id)
+        try:
+            data = _replay_incident_impl(incident_id, with_markdown=True, safety=safety)
+        except ToolRejected as e:
+            data = {"error": str(e)}
         if "error" in data:
             return f"# Error\n\n{data['error']}\n"
         return data.get("markdown") or ""
@@ -90,5 +110,9 @@ def register(mcp) -> None:
     )
     def state_resource(server_id: str) -> str:
         from mcp_server.tools.state import _state_report_impl
+        try:
+            safety.require_allowed(server_id)
+        except ToolRejected as e:
+            return f"# Error\n\n{e}\n"
         data = _state_report_impl(server_id)
         return data.get("markdown") or ""

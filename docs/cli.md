@@ -97,6 +97,12 @@ Run exactly one cycle of all loops and exit. Useful for cron-driven
 deployments, test environments, or troubleshooting ("does anything
 collect?").
 
+It also runs retention when the last successful retention run is more than
+24 h old. That time is kept in the monitoring DB (`seeql_state`), so a
+`--once` every few minutes from cron cleans up once a day; a run by
+`seeql run` / `serve` counts too. A run where a table's cleanup failed is
+not recorded, so the next `--once` tries again.
+
 ---
 
 ## `seeql serve`
@@ -186,6 +192,13 @@ seeql investigations trigger --type lock_cascade --severity critical \
 # Abort a running investigation
 seeql investigations abort 17 --reason "false alarm"
 ```
+
+Phase 3 (sampling) runs on the scheduler, so `trigger`, `seeql mcp` and
+`seeql serve --no-scheduler` complete an investigation after Phase 2. An
+abort takes effect at the next phase boundary or sampling tick; nothing
+the running phase writes afterwards undoes it. On startup the scheduler
+aborts investigations a restart orphaned: every one in Phase 3, and any
+other started more than 10 minutes earlier.
 
 `list --status` filters on `queued`, `phase1`, `phase2`, `phase3`,
 `completed`, `aborted`, or `load_guard_paused`. `trigger --severity`

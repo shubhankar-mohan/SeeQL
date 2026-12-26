@@ -19,10 +19,13 @@ are active in METRIC_CONFIGS.)
 """
 
 import logging
+import math
 import threading
+import time
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
+from alerting.incidents import WINDOW_LOOKBACK
 from alerting.models import Alert, Severity
 from storage.connection import get_mon_reader
 
@@ -32,19 +35,28 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Per-cycle cache (Phase 1.2)
 # ---------------------------------------------------------------------------
-# detect_anomalies() is called from two places every medium loop:
-#   1. agent/state_builder.py — to render anomalies into the state report
-#   2. alerting/engine.py via evaluate_anomaly() — to fire anomaly alerts
-# Computing baselines twice per cycle is wasted work. The cache key combines
-# server_id + z-threshold + the current wall-clock minute, so a cycle sees
-# the same result and the next cycle sees fresh computation.
-_detect_cache: dict[tuple, list] = {}
+# detect_anomalies() is called twice every medium loop:
+#   1. scheduler.runner's anomaly pipeline (no z override) — persists events
+#   2. the anomaly_detection alert rule, evaluate_anomaly() (z override)
+# A full baseline pass costs tens of millions of SQLite VM steps on months of
+# history, so it is done once. What is cached is the z-independent part —
+# each metric's Baseline, per server — and each caller's thresholds are
+# applied on top. (The cache used to hold finished results keyed on the z
+# override, so the rule never reused the pipeline's pass.) An entry is
+# reused for half a medium-loop interval: long enough for the alert pass
+# that follows the pipeline, short enough that the next cycle recomputes.
+_detect_cache: dict[str, tuple[float, dict]] = {}
 _cache_lock = threading.Lock()
+_clock = time.monotonic
 
 
-def _cache_key(server_id: str, z_override: float | None) -> tuple:
-    minute = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")
-    return (server_id, z_override, minute)
+def _cache_ttl_seconds() -> float:
+    try:
+        from config import get_config
+        medium = float((get_config().get("intervals") or {}).get("medium_loop", 300))
+    except Exception:
+        medium = 300.0
+    return medium / 2
 
 
 def _clear_cache():
@@ -98,117 +110,139 @@ class AnomalyResult:
 # Baseline computation queries
 # ---------------------------------------------------------------------------
 
-# Helper: normalize ISO timestamps with 'T' separator for SQLite datetime()
-# All baseline queries use _TS() macro to handle both '2026-03-08T13:29:14' and '2026-03-08 13:29:14'
-_TS = "REPLACE({time_col}, 'T', ' ')"
+# A baseline is built from the samples in a window, given as [lo, hi)
+# timestamp ranges (see _window()). Each sample query returns one row per
+# sample: `val`, and `kept`, the same value or NULL when the sample lies
+# inside an incident window. _baseline_values() picks the column; mean and
+# stddev are computed in Python, in one pass over the rows (the SQL they
+# replace read every row twice).
 
-# Excludes samples that fall inside a recorded incident window on the same
-# server (P1c-2). Without this, the DETECTION baseline is poisoned by the
-# very incident data it should be comparing the current value against — an
-# ongoing lock cascade inflates its own baseline mean/stddev, which can mask
-# the next incident or blow up the "normal" band. Mirrors the exclusion the
-# display query already uses (agent/queries.py BASELINE_THREADS_RUNNING /
-# BASELINE_QPS), but correlates via `{table}.server_id` — a plain column
-# reference, not a bound parameter — instead of a fresh `?`. `{table}` has no
-# alias in these templates, so qualifying by its real name is the only way to
-# reach the outer row from inside the NOT EXISTS subquery, and it always
-# matches whichever server_id the enclosing `{extra_where}` already filtered
-# on. This keeps the existing (server_id, server_id) param tuples in
-# _query_baseline() unchanged — no new `?` to thread through.
-_EXCLUDE_INCIDENTS = """
-      AND NOT EXISTS (
+# True when the sample at {time_col} falls inside a recorded incident window
+# on the same server (P1c-2). Without the exclusion this drives, the
+# DETECTION baseline is poisoned by the very incident data it should be
+# comparing the current value against -- an ongoing lock cascade inflates its
+# own baseline mean/stddev, which can mask the next incident or blow up the
+# "normal" band. Mirrors the exclusion the display query already uses
+# (agent/queries.py BASELINE_THREADS_RUNNING / BASELINE_QPS), but correlates
+# via `{table}.server_id`, a plain column reference, not a bound parameter.
+# Windows that contain a moment started at most WINDOW_LOOKBACK before it, so
+# the lookup is a short (server_id, start_time) index range whatever the
+# history.
+_IN_INCIDENT = """EXISTS (
           SELECT 1 FROM incident_windows iw
           WHERE iw.server_id = {table}.server_id
-            AND datetime(""" + _TS + """)
-                BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
-      )
-"""
+            AND iw.start_time >= strftime('%Y-%m-%dT%H:%M:%f', {time_col}, '""" + WINDOW_LOOKBACK + """')
+            AND {time_col}
+                BETWEEN iw.start_time AND iw.end_time
+      )"""
+
+# When incident windows cover more than this share of a baseline's window,
+# the baseline keeps the incident samples. Leaving them out is right while
+# incidents are the exception: they would raise the bar for the next one.
+# Once they cover most of the window they are what those hours normally look
+# like, and leaving them out keeps only the quiet minority: the stddev
+# shrinks, ordinary values score as anomalies and open incidents, and those
+# incidents exclude still more samples. Keeping every sample breaks that
+# loop. A robust estimate (median/MAD) was the alternative; it breaks down
+# at the same 50% point, its MAD is 0 for an integer gauge that mostly sits
+# on one value, and it would change what every z threshold and stddev floor
+# below means. Coverage is measured in time, not in samples: lock_frequency
+# has a row only for 5-minute buckets that saw lock waits, so one lock storm
+# can fill most of its rows in a few hours.
+_MAX_INCIDENT_COVERAGE = 0.5
 
 
-def _same_hour_band() -> str:
-    """SQL IN-list for the current UTC hour +/- 1, wraparound, zero-padded.
+def _utcnow() -> datetime:
+    """Naive UTC now: the clock the baseline windows and freshness use."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _iso_ms(dt: datetime) -> str:
+    """`dt` as strftime('%Y-%m-%dT%H:%M:%f') would write it."""
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}"
+
+
+def _same_hour_ranges(now: datetime) -> list[tuple[str, str]]:
+    """[lo, hi) timestamp ranges of the same-hour baseline: in each of the
+    last five weeks, the three hours around this time of the week (the
+    current UTC hour and its neighbours), clipped to the last 28 days and to
+    10 minutes ago.
 
     P1c-10: an exact-hour match over a 28-day same-weekday window yields only
-    ~4 samples (one per matching weekday) — too thin for a stable stddev. A
-    +/-1-hour band roughly triples that to ~12. The three hours are computed
-    here from wall-clock integers, not user input, so interpolating them
-    directly into the query string is injection-safe.
+    ~4 samples (one per matching weekday) -- too thin for a stable stddev. A
+    +/-1-hour band roughly triples that to ~12. At 00:xx the band starts at
+    23:00 the day before. (The strftime('%w'/'%H') filter this replaced
+    wrapped the hour but kept the weekday, taking 23:00 at the END of the
+    same day instead.)
+
+    Each range is read off the (server_id, time) index. Testing strftime of
+    every row instead walked all 28 days to keep 15 hours of them. Bounds are
+    strings in the stored format and compare as strings, as the 28-day /
+    10-minute cutoffs always have; an hour bound is written without a
+    fraction ('T09:00:00') so a row stamped exactly 'T09:00:00' still sorts
+    inside its hour. Rows are stored in UTC, so the string's hour is the
+    UTC hour.
     """
-    h = datetime.now(timezone.utc).hour
-    hours = ((h - 1) % 24, h, (h + 1) % 24)
-    return ", ".join(f"'{x:02d}'" for x in hours)
+    lower = _iso_ms(now - timedelta(days=28))
+    upper = _iso_ms(now - timedelta(minutes=10))
+    band_start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
+    ranges: list[tuple[str, str]] = []
+    for week in range(5):
+        start = band_start - timedelta(days=7 * week)
+        lo = max(start.strftime("%Y-%m-%dT%H:%M:%S"), lower)
+        hi = min((start + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S"), upper)
+        if lo < hi:
+            ranges.append((lo, hi))
+    return ranges
 
 
-# Same hour (+/- 1h band), same day-of-week, last 4 weeks
-_BASELINE_SAME_HOUR_DOW = """
-SELECT AVG(val) as mean,
-       CASE WHEN COUNT(*) > 1
-            THEN SQRT(SUM((val - avg_sub.avg_val) * (val - avg_sub.avg_val)) / (COUNT(*) - 1))
-            ELSE 0 END as stddev,
-       COUNT(*) as cnt
-FROM (
-    SELECT {value_col} as val
-    FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-28 days')
-      AND datetime(""" + _TS + """) < datetime('now', '-10 minutes')
-      AND strftime('%w', """ + _TS + """) = strftime('%w', 'now')
-      AND strftime('%H', """ + _TS + """) IN ({hour_band})
-      {extra_where}""" + _EXCLUDE_INCIDENTS + """
-) sub
-CROSS JOIN (
-    SELECT AVG({value_col}) as avg_val
-    FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-28 days')
-      AND datetime(""" + _TS + """) < datetime('now', '-10 minutes')
-      AND strftime('%w', """ + _TS + """) = strftime('%w', 'now')
-      AND strftime('%H', """ + _TS + """) IN ({hour_band})
-      {extra_where}""" + _EXCLUDE_INCIDENTS + """
-) avg_sub
+def _ranges_cte(ranges: list[tuple[str, str]]) -> str:
+    return "WITH ranges(lo, hi) AS (VALUES " + ", ".join(["(?, ?)"] * len(ranges)) + ")"
+
+
+# Windows of the single-range baselines: (how far back, how long before now
+# it stops). "all" is the fallback while history is thin (bootstrapping):
+# everything up to 10 minutes ago, but no further back than the same-hour
+# baseline's 28 days, so a metric that keeps falling back does not read its
+# whole history every cycle.
+_WINDOWS = {
+    "24h": (timedelta(hours=24), timedelta(minutes=30)),
+    "7d": (timedelta(days=7), timedelta(minutes=30)),
+    "all": (timedelta(days=28), timedelta(minutes=10)),
+}
+
+
+def _window(kind: str, now: datetime) -> list[tuple[str, str]]:
+    """[lo, hi) ranges of a baseline window: "same_hour" (same weekday,
+    current hour +/- 1, last 4 weeks), "24h" (rolling, for metrics without
+    strong weekly patterns), "7d", or the "all" fallback."""
+    if kind == "same_hour":
+        return _same_hour_ranges(now)
+    back, stop = _WINDOWS[kind]
+    return [(_iso_ms(now - back), _iso_ms(now - stop))]
+
+
+# Samples of a plain metric: one {value_col} per row of {table} in the
+# window. `{ranges_cte}` binds the ranges first, then {extra_where} its
+# server_id.
+_SAMPLES = """
+{ranges_cte}
+SELECT {value_col} AS val,
+       CASE WHEN """ + _IN_INCIDENT + """ THEN NULL ELSE {value_col} END AS kept
+FROM ranges CROSS JOIN {table}
+WHERE {time_col} >= ranges.lo AND {time_col} < ranges.hi
+  {extra_where}
 """
 
-# Rolling 24-hour baseline (for metrics without strong weekly patterns)
-_BASELINE_24H = """
-SELECT AVG(val) as mean,
-       CASE WHEN COUNT(*) > 1
-            THEN SQRT(SUM((val - avg_sub.avg_val) * (val - avg_sub.avg_val)) / (COUNT(*) - 1))
-            ELSE 0 END as stddev,
-       COUNT(*) as cnt
-FROM (
-    SELECT {value_col} as val
-    FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-24 hours')
-      AND datetime(""" + _TS + """) < datetime('now', '-30 minutes')
-      {extra_where}""" + _EXCLUDE_INCIDENTS + """
-) sub
-CROSS JOIN (
-    SELECT AVG({value_col}) as avg_val
-    FROM {table}
-    WHERE datetime(""" + _TS + """) >= datetime('now', '-24 hours')
-      AND datetime(""" + _TS + """) < datetime('now', '-30 minutes')
-      {extra_where}""" + _EXCLUDE_INCIDENTS + """
-) avg_sub
-"""
-
-# Fallback: all available data excluding last 10 minutes (for bootstrapping)
-# Uses REPLACE to normalize ISO 'T' separator to space for datetime() comparison
-_BASELINE_ALL = """
-SELECT AVG(val) as mean,
-       CASE WHEN COUNT(*) > 1
-            THEN SQRT(SUM((val - avg_sub.avg_val) * (val - avg_sub.avg_val)) / (COUNT(*) - 1))
-            ELSE 0 END as stddev,
-       COUNT(*) as cnt
-FROM (
-    SELECT {value_col} as val
-    FROM {table}
-    WHERE datetime(REPLACE({time_col}, 'T', ' ')) < datetime('now', '-10 minutes')
-      {extra_where}
-) sub
-CROSS JOIN (
-    SELECT AVG({value_col}) as avg_val
-    FROM {table}
-    WHERE datetime(REPLACE({time_col}, 'T', ' ')) < datetime('now', '-10 minutes')
-      {extra_where}
-) avg_sub
+# Incident windows on a server that overlap the ranges, for
+# _incident_coverage(). Same bounded start_time lookback as _IN_INCIDENT.
+_OVERLAPPING_INCIDENTS = """
+{ranges_cte}
+SELECT ranges.lo AS lo, ranges.hi AS hi, iw.start_time AS start_time, iw.end_time AS end_time
+FROM ranges CROSS JOIN incident_windows iw
+WHERE iw.server_id = ?
+  AND iw.start_time >= strftime('%Y-%m-%dT%H:%M:%f', ranges.lo, '""" + WINDOW_LOOKBACK + """')
+  AND iw.start_time < ranges.hi
 """
 
 
@@ -216,12 +250,25 @@ CROSS JOIN (
 # Metric definitions
 # ---------------------------------------------------------------------------
 
+# lock_frequency counts lock-wait rows per bucket of this many minutes. The
+# current value and the baseline must use the same bucket: the current count
+# used to cover 5 minutes while the baseline averaged whole hours, so the
+# threshold sat ~12x above anything the current value could reach.
+_LOCK_BUCKET_MINUTES = 5
+_LOCK_BUCKET = (
+    "strftime('%Y-%m-%d %H', snapshot_time), "
+    f"CAST(strftime('%M', snapshot_time) AS INTEGER) / {_LOCK_BUCKET_MINUTES}"
+)
+
 #
 # METRIC_CONFIGS — every query includes `AND server_id = ?` so a multi-server
-# deployment computes independent baselines per server. The `extra_where`
-# strings are used TWICE in the baseline templates (once in `sub`, once in
-# `avg_sub`), so any caller of compute_baseline passes (server_id, server_id).
-# current_query / baseline_query take a single (server_id,).
+# deployment computes independent baselines per server. `baseline_type` names
+# the window (see _window()); "custom" metrics bring their own
+# `samples_query` and name their window in `window`. Sample queries take the
+# window's ranges first, then the server_id for every other `?`. A
+# current_query takes (server_id,); one that reads one sample also returns
+# its `ts`, so compute_baseline can drop a value too old to describe the
+# server now (see _is_stale).
 #
 METRIC_CONFIGS = {
     "qps": {
@@ -230,7 +277,7 @@ METRIC_CONFIGS = {
         "value_col": "per_second",
         "extra_where": "AND server_id = ? AND variable_name = 'Queries' AND per_second IS NOT NULL",
         "current_query": """
-            SELECT per_second as val FROM global_status_snapshots
+            SELECT per_second as val, snapshot_time as ts FROM global_status_snapshots
             WHERE variable_name = 'Queries' AND per_second IS NOT NULL
               AND server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -247,7 +294,7 @@ METRIC_CONFIGS = {
         "value_col": "raw_value",
         "extra_where": "AND server_id = ? AND variable_name = 'Threads_running'",
         "current_query": """
-            SELECT raw_value as val FROM global_status_snapshots
+            SELECT raw_value as val, snapshot_time as ts FROM global_status_snapshots
             WHERE variable_name = 'Threads_running'
               AND server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -264,7 +311,7 @@ METRIC_CONFIGS = {
         "value_col": "raw_value",
         "extra_where": "AND server_id = ? AND variable_name = 'Threads_connected'",
         "current_query": """
-            SELECT raw_value as val FROM global_status_snapshots
+            SELECT raw_value as val, snapshot_time as ts FROM global_status_snapshots
             WHERE variable_name = 'Threads_connected'
               AND server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
@@ -281,9 +328,9 @@ METRIC_CONFIGS = {
         "value_col": "value",
         "extra_where": "AND server_id = ? AND metric_name = 'cpu_utilization'",
         "current_query": """
-            SELECT value as val FROM gcp_metric_snapshots
+            SELECT value as val, snapshot_time as ts FROM gcp_metric_snapshots
             WHERE metric_name = 'cpu_utilization'
-              AND server_id = ?
+              AND +server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
         """,
         "baseline_type": "same_hour",
@@ -303,9 +350,9 @@ METRIC_CONFIGS = {
         "value_col": "value",
         "extra_where": "AND server_id = ? AND metric_name = 'memory_utilization'",
         "current_query": """
-            SELECT value as val FROM gcp_metric_snapshots
+            SELECT value as val, snapshot_time as ts FROM gcp_metric_snapshots
             WHERE metric_name = 'memory_utilization'
-              AND server_id = ?
+              AND +server_id = ?
             ORDER BY snapshot_time DESC LIMIT 1
         """,
         "baseline_type": "24h",
@@ -321,70 +368,39 @@ METRIC_CONFIGS = {
         "extra_where": "AND server_id = ?",
         "current_query": """
             SELECT COUNT(*) as val FROM lock_wait_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-5 minutes')
+            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-""" + str(_LOCK_BUCKET_MINUTES) + """ minutes')
               AND server_id = ?
         """,
-        # P1c-2: baseline_type=="custom" bypasses the _BASELINE_* templates
-        # (and their _EXCLUDE_INCIDENTS splice) entirely -- _query_baseline
-        # runs this string verbatim. The exclusion has to be hand-rolled
-        # here, at the level that actually selects raw lock_wait_snapshots
-        # ROWS (before GROUP BY collapses them into per-hour counts), so an
-        # hour fully consumed by an incident just vanishes from the
-        # GROUP BY result instead of contributing an inflated count. Same
-        # REPLACE-wrapped BETWEEN correlation as _EXCLUDE_INCIDENTS, but
-        # correlating on the bare table name (no alias here) instead of a
-        # `{table}` template placeholder, and with no new `?` -- server_id
-        # is a plain column reference, so _query_baseline's
-        # `n = q.count("?")` / `[server_id] * n` still binds correctly (2
-        # placeholders, unchanged).
-        "baseline_query": """
-            SELECT AVG(val) as mean,
-                   CASE WHEN COUNT(*) > 1
-                        THEN SQRT(SUM((val - avg_sub.avg_val) * (val - avg_sub.avg_val)) / (COUNT(*) - 1))
-                        ELSE 0 END as stddev,
-                   COUNT(*) as cnt
-            FROM (
-                SELECT COUNT(*) as val
-                FROM lock_wait_snapshots
-                WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
-                  AND datetime(REPLACE(snapshot_time,'T',' ')) < datetime('now', '-30 minutes')
-                  AND server_id = ?
-                  AND NOT EXISTS (
-                      SELECT 1 FROM incident_windows iw
-                      WHERE iw.server_id = lock_wait_snapshots.server_id
-                        AND datetime(REPLACE(lock_wait_snapshots.snapshot_time,'T',' '))
-                            BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
-                  )
-                GROUP BY strftime('%Y-%m-%d %H', snapshot_time)
-            ) sub
-            CROSS JOIN (
-                SELECT AVG(val) as avg_val FROM (
-                    SELECT COUNT(*) as val
-                    FROM lock_wait_snapshots
-                    WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
-                      AND datetime(REPLACE(snapshot_time,'T',' ')) < datetime('now', '-30 minutes')
-                      AND server_id = ?
-                      AND NOT EXISTS (
-                          SELECT 1 FROM incident_windows iw
-                          WHERE iw.server_id = lock_wait_snapshots.server_id
-                            AND datetime(REPLACE(lock_wait_snapshots.snapshot_time,'T',' '))
-                                BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
-                      )
-                    GROUP BY strftime('%Y-%m-%d %H', snapshot_time)
-                )
-            ) avg_sub
+        # Counts per 5-minute bucket. The incident test runs on the raw
+        # lock_wait_snapshots ROWS, before GROUP BY collapses them, so a
+        # bucket's kept count is its rows outside incidents and a bucket
+        # wholly inside one drops out (NULL) instead of contributing an
+        # inflated count (P1c-2). Buckets with no lock waits produce no row,
+        # so the mean is over buckets that had at least one (the
+        # conservative side for a high-only metric).
+        "samples_query": """
+            {ranges_cte}
+            SELECT COUNT(*) AS val,
+                   NULLIF(SUM(CASE WHEN """ + _IN_INCIDENT.format(
+            table="lock_wait_snapshots", time_col="lock_wait_snapshots.snapshot_time") + """
+                              THEN 0 ELSE 1 END), 0) AS kept
+            FROM ranges CROSS JOIN lock_wait_snapshots
+            WHERE snapshot_time >= ranges.lo AND snapshot_time < ranges.hi
+              AND server_id = ?
+            GROUP BY """ + _LOCK_BUCKET + """
         """,
+        "window": "7d",
         "baseline_type": "custom",
         "high_z": 2.5,
         "low_z": None,
         "min_samples": 3,
-        "description": "Lock waits per interval",
+        "description": "Lock waits per 5 minutes",
     },
     # IMPORTANT: buffer_pool_hit_ratio deliberately bypasses the stale
     # buffer_pool_snapshots.hit_ratio column (see Phase 0.5 / audit finding #4).
     # HIT_RATE in INNODB_BUFFER_POOL_STATS is an instantaneous ~1-second
     # sample and returns 0 on idle intervals — broken for anomaly detection.
-    # Both current_query and baseline_query compute the cumulative ratio
+    # Both current_query and samples_query compute the cumulative ratio
     # from Innodb_buffer_pool_reads / _read_requests in global_status_snapshots,
     # matching what api.query_helpers.latest_hit_ratio_pct does for the UI.
     "buffer_pool_hit_ratio": {
@@ -395,7 +411,8 @@ METRIC_CONFIGS = {
         "current_query": """
             SELECT
                 1.0 - (CAST(reads.raw_value AS REAL) / NULLIF(requests.raw_value, 0))
-                AS val
+                AS val,
+                reads.snapshot_time AS ts
             FROM global_status_snapshots reads
             JOIN global_status_snapshots requests
               ON requests.snapshot_time = reads.snapshot_time
@@ -406,20 +423,16 @@ METRIC_CONFIGS = {
               AND requests.raw_value > 0
             ORDER BY reads.snapshot_time DESC LIMIT 1
         """,
-        # P1c-2: same gap as lock_frequency above -- baseline_type=="custom"
-        # bypasses _EXCLUDE_INCIDENTS entirely. Here the exclusion only
-        # needs to appear ONCE, inside the `ratios` CTE's WHERE clause,
-        # because both downstream references (`FROM ratios` and avg_sub's
-        # `FROM ratios`) read the same already-filtered CTE -- unlike
-        # lock_frequency, which repeats the raw SELECT per branch. Still no
-        # new `?`: correlates on the `reads` alias already in scope, so
-        # _query_baseline's placeholder count (1) is unchanged.
-        "baseline_query": """
-            WITH ratios AS (
+        "samples_query": """
+            {ranges_cte}
+            SELECT ratio AS val, CASE WHEN in_incident THEN NULL ELSE ratio END AS kept
+            FROM (
                 SELECT
                     1.0 - (CAST(reads.raw_value AS REAL) / NULLIF(requests.raw_value, 0))
-                        AS val
-                FROM global_status_snapshots reads
+                        AS ratio,
+                    """ + _IN_INCIDENT.format(table="reads", time_col="reads.snapshot_time") + """
+                        AS in_incident
+                FROM ranges CROSS JOIN global_status_snapshots reads
                 JOIN global_status_snapshots requests
                   ON requests.snapshot_time = reads.snapshot_time
                  AND requests.server_id = reads.server_id
@@ -427,24 +440,11 @@ METRIC_CONFIGS = {
                   AND requests.variable_name = 'Innodb_buffer_pool_read_requests'
                   AND reads.server_id = ?
                   AND requests.raw_value > 0
-                  AND datetime(REPLACE(reads.snapshot_time,'T',' ')) >= datetime('now', '-24 hours')
-                  AND datetime(REPLACE(reads.snapshot_time,'T',' ')) < datetime('now', '-30 minutes')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM incident_windows iw
-                      WHERE iw.server_id = reads.server_id
-                        AND datetime(REPLACE(reads.snapshot_time,'T',' '))
-                            BETWEEN datetime(REPLACE(iw.start_time,'T',' ')) AND datetime(REPLACE(iw.end_time,'T',' '))
-                  )
+                  AND reads.snapshot_time >= ranges.lo AND reads.snapshot_time < ranges.hi
             )
-            SELECT AVG(val) as mean,
-                   CASE WHEN COUNT(*) > 1
-                        THEN SQRT(SUM((val - avg_sub.avg_val) * (val - avg_sub.avg_val)) / (COUNT(*) - 1))
-                        ELSE 0 END as stddev,
-                   COUNT(*) as cnt
-            FROM ratios
-            CROSS JOIN (SELECT AVG(val) as avg_val FROM ratios) avg_sub
         """,
-        "baseline_type": "custom",  # escapes the format-string templates
+        "window": "24h",
+        "baseline_type": "custom",
         "high_z": None,  # high hit ratio is good
         "low_z": -2.5,   # detect drops
         "min_samples": 5,
@@ -492,6 +492,41 @@ _MIN_ABS_DELTA = {
     "threads_connected": 20,
     "qps": 50,
 }
+# Relative stddev floor, as a fraction of the baseline mean, for the
+# unbounded count/rate metrics. A history steadier than this (QPS 1000 +/- 5)
+# is too thin to score against: without it a +5% move reads as z~10,
+# critical. Bounded-ratio metrics are left out for the reason given above.
+_REL_STDDEV_FLOOR = 0.05
+_BOUNDED_RATIO_METRICS = {"buffer_pool_hit_ratio", "cpu_utilization", "memory_utilization"}
+
+
+# A current value older than this many medium-loop cycles is ignored. Every
+# metric's current value is collected by the medium loop, so a fresh one is at
+# most one cycle old; an older one means collection stopped (server down,
+# collectors failing), and re-scoring the last spike every cycle would keep an
+# incident open for the whole outage.
+_FRESH_CYCLES = 2
+_MIN_FRESH_SECONDS = 600
+
+
+def _max_current_age_seconds() -> float:
+    try:
+        from config import get_config
+        medium = float((get_config().get("intervals") or {}).get("medium_loop", 300))
+    except Exception:
+        medium = 300.0
+    return max(_FRESH_CYCLES * medium, _MIN_FRESH_SECONDS)
+
+
+def _is_stale(ts) -> bool:
+    """True when sample timestamp `ts` is older than _max_current_age_seconds().
+    An unparseable timestamp counts as fresh: freshness must never hide data."""
+    try:
+        when = _parse_utc(ts)
+    except (TypeError, ValueError):
+        return False
+    age = _utcnow() - when
+    return age.total_seconds() > _max_current_age_seconds()
 
 
 def compute_baseline(
@@ -501,11 +536,14 @@ def compute_baseline(
 ) -> Baseline | None:
     """Compute statistical baseline for a metric on a specific server.
 
-    Tries the preferred baseline window first, then falls back to all
-    available data if there aren't enough samples (bootstrapping phase).
+    Tries the preferred baseline window first, then, for the non-custom
+    metrics, the last 28 days at every hour while that has too few samples
+    (bootstrapping). Both leave out samples inside incident windows unless
+    incidents cover most of the window (see _baseline_values()).
     """
     sid = _resolve_server_id(server_id)
     min_samples = config.get("min_samples", 3)
+    now = _utcnow()
 
     try:
         with get_mon_reader() as conn:
@@ -513,42 +551,41 @@ def compute_baseline(
             row = conn.execute(config["current_query"], (sid,)).fetchone()
             if not row or row["val"] is None:
                 return None
+            if "ts" in row.keys() and _is_stale(row["ts"]):
+                return None
             current = float(row["val"])
 
-            # Try primary baseline
-            brow = _query_baseline(conn, config, sid)
-
-            # Fall back to all available data if insufficient samples
-            if not brow or brow["cnt"] < min_samples:
-                if config["baseline_type"] != "custom":
-                    query = _BASELINE_ALL.format(**config)
-                    # _BASELINE_ALL uses {extra_where} twice → two server_id params
-                    brow = conn.execute(query, (sid, sid)).fetchone()
-
-            if not brow or brow["cnt"] < min_samples:
+            kind = config.get("window") or config["baseline_type"]
+            values = _baseline_values(conn, config, sid, _window(kind, now))
+            if len(values) < min_samples and config["baseline_type"] != "custom":
+                values = _baseline_values(conn, config, sid, _window("all", now))
+            if len(values) < min_samples:
                 return None
 
-            mean = float(brow["mean"] or 0)
-            stddev = float(brow["stddev"] or 0)
+            mean, stddev = _mean_stddev(values)
 
             # Variance floor (P1c-3): flat/near-flat history would make a raw
-            # z-score explode on a near-zero denominator, so floor the stddev.
+            # z-score explode on a near-zero denominator, so floor the stddev
+            # to the larger of the absolute floor and 5% of the mean.
             # INTEGER count metrics (those with a _MIN_ABS_DELTA entry) also
             # require a material absolute move — a 1->3 threads blip is noise.
-            # Bounded-ratio metrics (hit_ratio, cpu, memory) use the stddev
-            # floor ALONE: a mean*0.5 absolute move is impossible on a 0-1
-            # scale and would suppress a catastrophic 0.999->0.95 drop.
-            if stddev == 0 or stddev < max(mean * 0.05, _MIN_STDDEV.get(metric_name, 1.0)):
+            # Bounded-ratio metrics (hit_ratio, cpu, memory) use the absolute
+            # stddev floor ALONE: 5% of a 0.999 hit ratio is 0.05, which
+            # would hide a catastrophic 0.999->0.95 drop.
+            floor = _MIN_STDDEV.get(metric_name, 1.0)
+            if metric_name not in _BOUNDED_RATIO_METRICS:
+                floor = max(floor, abs(mean) * _REL_STDDEV_FLOOR)
+            if stddev < floor:
                 abs_delta_floor = _MIN_ABS_DELTA.get(metric_name)
                 if abs_delta_floor is not None and abs(current - mean) < abs_delta_floor:
                     return None
-                stddev = max(stddev, _MIN_STDDEV.get(metric_name, 1.0))
+                stddev = floor
 
             return Baseline(
                 metric=metric_name,
                 mean=mean,
                 stddev=stddev,
-                sample_count=int(brow["cnt"]),
+                sample_count=len(values),
                 current=current,
             )
     except Exception as e:
@@ -556,26 +593,75 @@ def compute_baseline(
         return None
 
 
-def _query_baseline(conn, config: dict, server_id: str):
-    """Run the primary baseline query for a specific server.
-
-    For custom baseline_query, we count placeholders and pass server_id
-    that many times — different custom queries have different numbers of
-    `server_id = ?` clauses (lock_frequency has 2, buffer_pool_hit_ratio
-    has 1 via a CTE).
-    """
+def _baseline_values(conn, config: dict, server_id: str,
+                     ranges: list[tuple[str, str]]) -> list[float]:
+    """The samples in `ranges` a baseline is computed from: all but those
+    inside incident windows, or all of them when incident windows cover more
+    than _MAX_INCIDENT_COVERAGE of the ranges' time."""
+    if not ranges:
+        return []
+    cte = _ranges_cte(ranges)
     if config["baseline_type"] == "custom":
-        q = config["baseline_query"]
-        n = q.count("?")
-        params = tuple([server_id] * n)
-        return conn.execute(q, params).fetchone()
-    elif config["baseline_type"] == "same_hour":
-        query = _BASELINE_SAME_HOUR_DOW.format(hour_band=_same_hour_band(), **config)
-        # {extra_where} is inlined twice in the template
-        return conn.execute(query, (server_id, server_id)).fetchone()
-    else:  # 24h
-        query = _BASELINE_24H.format(**config)
-        return conn.execute(query, (server_id, server_id)).fetchone()
+        q = config["samples_query"].replace("{ranges_cte}", cte)
+    else:
+        q = _SAMPLES.format(ranges_cte=cte, **config)
+    bounds = [b for r in ranges for b in r]
+    rows = conn.execute(q, bounds + [server_id] * (q.count("?") - len(bounds))).fetchall()
+    every = [float(r["val"]) for r in rows if r["val"] is not None]
+    kept = [float(r["kept"]) for r in rows if r["kept"] is not None]
+    if len(kept) < len(every):
+        coverage = _incident_coverage(conn, server_id, ranges)
+        if coverage > _MAX_INCIDENT_COVERAGE:
+            logger.debug("Baseline on %s keeps incident samples: incidents cover %.0f%% "
+                         "of its window", server_id, coverage * 100)
+            return every
+    return kept
+
+
+def _parse_utc(value) -> datetime:
+    """A stored timestamp as a naive UTC datetime (ValueError if unparseable)."""
+    when = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    if when.tzinfo is not None:
+        when = when.astimezone(timezone.utc).replace(tzinfo=None)
+    return when
+
+
+def _incident_coverage(conn, server_id: str, ranges: list[tuple[str, str]]) -> float:
+    """Share of the time in `ranges` that lies inside incident windows on
+    `server_id`, overlapping windows counted once."""
+    spans: dict[tuple[str, str], list[tuple[datetime, datetime]]] = {r: [] for r in ranges}
+    q = _OVERLAPPING_INCIDENTS.replace("{ranges_cte}", _ranges_cte(ranges))
+    for row in conn.execute(q, [b for r in ranges for b in r] + [server_id]):
+        try:
+            start = max(_parse_utc(row["start_time"]), _parse_utc(row["lo"]))
+            end = min(_parse_utc(row["end_time"]), _parse_utc(row["hi"]))
+        except ValueError:
+            continue
+        if start < end:
+            spans[(row["lo"], row["hi"])].append((start, end))
+    covered = 0.0
+    for windows in spans.values():
+        run_start = run_end = None
+        for start, end in sorted(windows):
+            if run_end is None or start > run_end:
+                if run_end is not None:
+                    covered += (run_end - run_start).total_seconds()
+                run_start, run_end = start, end
+            else:
+                run_end = max(run_end, end)
+        if run_end is not None:
+            covered += (run_end - run_start).total_seconds()
+    total = sum((_parse_utc(hi) - _parse_utc(lo)).total_seconds() for lo, hi in ranges)
+    return covered / total if total > 0 else 0.0
+
+
+def _mean_stddev(values: list[float]) -> tuple[float, float]:
+    """Mean and sample standard deviation (0 for a single value)."""
+    n = len(values)
+    mean = math.fsum(values) / n
+    if n < 2:
+        return mean, 0.0
+    return mean, math.sqrt(math.fsum((v - mean) ** 2 for v in values) / (n - 1))
 
 
 def _apply_cpu_floor(severity: str, current_value: float | None, floor: float = 0.50) -> str:
@@ -589,17 +675,36 @@ def _apply_cpu_floor(severity: str, current_value: float | None, floor: float = 
     return severity
 
 
-def _detect_anomalies_uncached(
+def _baselines(server_id: str, max_age_seconds: float | None) -> dict:
+    """{metric: Baseline or None} for one server, from the cache when the
+    entry is younger than `max_age_seconds` (default: _cache_ttl_seconds();
+    0 forces a fresh pass)."""
+    ttl = _cache_ttl_seconds() if max_age_seconds is None else max_age_seconds
+    now = _clock()
+    with _cache_lock:
+        hit = _detect_cache.get(server_id)
+    if hit is not None and now - hit[0] < ttl:
+        return hit[1]
+    baselines = {
+        metric_name: compute_baseline(metric_name, config, server_id=server_id)
+        for metric_name, config in METRIC_CONFIGS.items()
+    }
+    with _cache_lock:
+        _detect_cache[server_id] = (now, baselines)
+    return baselines
+
+
+def _classify(
     server_id: str,
+    baselines: dict,
     z_threshold_override: float | None,
 ) -> list[AnomalyResult]:
-    """The uncached version of detect_anomalies — call through the public
-    function so the per-cycle cache applies."""
+    """Apply each metric's thresholds (or the override) to its baseline."""
     anomalies = []
     ts = datetime.now(timezone.utc).isoformat()
 
     for metric_name, config in METRIC_CONFIGS.items():
-        baseline = compute_baseline(metric_name, config, server_id=server_id)
+        baseline = baselines.get(metric_name)
         if baseline is None:
             continue
 
@@ -661,31 +766,18 @@ def _detect_anomalies_uncached(
 def detect_anomalies(
     server_id: str | None = None,
     z_threshold_override: float | None = None,
+    max_age_seconds: float | None = None,
 ) -> list[AnomalyResult]:
     """
     Run anomaly detection across all configured metrics for a specific server.
 
-    Results are cached per (server_id, z_override, cycle_minute) — back-to-back
-    calls in the same wall-clock minute return the same list, so state_builder
-    and the alert engine can each call this without duplicate baseline queries.
+    Baselines are cached per server (see _detect_cache): a call within half a
+    medium-loop interval of the last pass reuses it and only re-applies the
+    thresholds, so the alert rule after the pipeline costs no queries.
+    `max_age_seconds=0` forces a fresh pass (the pipeline does).
     """
     sid = _resolve_server_id(server_id)
-    key = _cache_key(sid, z_threshold_override)
-
-    with _cache_lock:
-        cached = _detect_cache.get(key)
-        if cached is not None:
-            return cached
-
-    results = _detect_anomalies_uncached(sid, z_threshold_override)
-
-    with _cache_lock:
-        # Trim old cache entries to keep memory bounded
-        if len(_detect_cache) > 32:
-            _detect_cache.clear()
-        _detect_cache[key] = results
-
-    return results
+    return _classify(sid, _baselines(sid, max_age_seconds), z_threshold_override)
 
 
 # ---------------------------------------------------------------------------
@@ -696,7 +788,9 @@ def evaluate_anomaly(rule_config: dict, server_id: str | None = None) -> Alert |
     """
     Alert rule: fire if any metric has a statistical anomaly.
 
-    Integrates with the existing alerting engine via RULE_EVALUATORS.
+    Integrates with the existing alerting engine via RULE_EVALUATORS. Runs in
+    the medium loop right after the anomaly pipeline and reuses that pass's
+    baselines (see _detect_cache), applying its own z_threshold.
     """
     sid = _resolve_server_id(server_id)
     z_threshold = rule_config.get("z_threshold", 3.0)

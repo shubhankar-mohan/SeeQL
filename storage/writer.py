@@ -474,13 +474,17 @@ def write_investigation(row: dict) -> int:
         return cursor.lastrowid
 
 
-def update_investigation(investigation_id: int, **fields) -> int:
+def update_investigation(investigation_id: int, only_open: bool = False, **fields) -> int:
     """
     Update selected fields on an investigations row.
 
     Only known columns are updated; unknown keys are silently ignored so
     callers can pass a free-form dict without worrying about typos blowing
     up at runtime. Returns rowcount (0 or 1).
+
+    only_open=True leaves a terminal row ('completed'/'aborted') alone and
+    returns 0: a phase that was running when the investigation was aborted
+    must not write its next status over the abort.
     """
     allowed = {
         "incident_window_id", "ended_at", "status", "phase3_next_run_at",
@@ -493,6 +497,8 @@ def update_investigation(investigation_id: int, **fields) -> int:
 
     set_clause = ", ".join(f"{k} = ?" for k in updates)
     sql = f"UPDATE investigations SET {set_clause} WHERE id = ?"
+    if only_open:
+        sql += " AND status NOT IN ('completed', 'aborted')"
     values = tuple(_serialize_value(updates[k]) for k in updates) + (investigation_id,)
 
     with get_mon_connection() as conn:
@@ -509,9 +515,9 @@ def abort_investigation(
     0 if the row was missing or already terminal ('completed'/'aborted') —
     in which case the caller must NOT report success.
 
-    Kept separate from update_investigation() on purpose: the normal
-    phase-transition path needs its unconditional UPDATE semantics, while
-    aborts must never clobber a finished RCA record.
+    Kept separate from update_investigation(): aborts must never clobber a
+    finished RCA record. (Phase transitions use update_investigation's
+    only_open=True so they never clobber an abort either.)
     """
     sql = (
         "UPDATE investigations "

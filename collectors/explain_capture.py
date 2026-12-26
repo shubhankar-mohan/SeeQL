@@ -11,6 +11,9 @@ queries by total time. This gives the LLM agent the ability to:
 Safety:
     - Uses EXPLAIN only (read-only, never executes the query)
     - Skips DDL, DML, and non-SELECT statements
+    - Skips sample text holding more than one statement (the monitored-MySQL
+      pool also disables multi-statement execution)
+    - Stops for the cycle after one EXPLAIN times out on a metadata lock
     - Truncates large plans to 64KB
     - Has its own error handling per query
 """
@@ -37,6 +40,27 @@ _EXPLAINABLE_PREFIXES = ("SELECT", "WITH")
 
 # Max EXPLAIN JSON size to store
 _MAX_EXPLAIN_SIZE = 65536
+
+# ER_LOCK_WAIT_TIMEOUT: the session's lock_wait_timeout ran out, e.g. queued
+# behind a pending ALTER on the table.
+_LOCK_WAIT_TIMEOUT_ERRNO = 1205
+
+
+class _LockWaitTimeout(Exception):
+    """An EXPLAIN gave up waiting for a metadata lock."""
+
+
+def _single_statement(sql_text: str) -> str | None:
+    """The statement without a trailing ';', or None if the text holds more
+    than one statement. Any other ';' counts, even inside a quoted literal:
+    skipping one EXPLAIN is cheaper than parsing quotes and comments well
+    enough to be sure."""
+    sql = sql_text.strip()
+    if sql.endswith(";"):
+        sql = sql[:-1].rstrip()
+    if ";" in sql:
+        return None
+    return sql
 
 
 class ExplainCaptureCollector(BaseCollector):
@@ -75,6 +99,13 @@ class ExplainCaptureCollector(BaseCollector):
                 normalized = sql_text.strip().upper()
                 if not normalized.startswith(_EXPLAINABLE_PREFIXES):
                     continue
+                sql_text = _single_statement(sql_text)
+                if sql_text is None:
+                    logger.debug(
+                        "skipping EXPLAIN for %s — sample text holds more than one statement",
+                        (q.get("digest") or "?")[:16],
+                    )
+                    continue
 
                 schema_name = q.get("schema_name")
                 digest = q.get("digest") or ""
@@ -88,7 +119,17 @@ class ExplainCaptureCollector(BaseCollector):
                     logger.debug("skipping EXPLAIN for %s — no schema recorded", digest[:16])
                     continue
 
-                explain_json = self._run_explain(conn, q, sql_text)
+                try:
+                    explain_json = self._run_explain(conn, q, sql_text)
+                except _LockWaitTimeout as e:
+                    # Every other EXPLAIN on that table would wait just as
+                    # long; one wait per cycle keeps the medium loop moving.
+                    logger.warning(
+                        f"explain_capture: EXPLAIN on `{schema_name}` timed out waiting "
+                        f"for a metadata lock (pending DDL?); skipping the remaining "
+                        f"EXPLAINs this cycle: {e}"
+                    )
+                    break
                 if explain_json:
                     rows.append({
                         "captured_at": now,
@@ -140,6 +181,8 @@ class ExplainCaptureCollector(BaseCollector):
             return explain_output
 
         except Exception as e:
+            if getattr(e, "errno", None) == _LOCK_WAIT_TIMEOUT_ERRNO:
+                raise _LockWaitTimeout(str(e)) from e
             logger.debug(
                 f"EXPLAIN failed for digest {(query_info.get('digest') or '?')[:16]}: {e}"
             )

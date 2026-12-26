@@ -17,7 +17,13 @@ Phase 2 (≤120s, budgeted):
     WEBHOOK_SYSTEM_PROMPT (system turn) + tool_budget → root-cause finding
 
 Phase 3 (scheduled separately via scheduler.add_job + DateTrigger):
-    implemented in CP5.
+    alerting/phase3.py. It needs a scheduler in this process; without one
+    (API-only server, MCP sidecar, CLI) the investigation completes on what
+    Phase 2 found.
+
+An investigation can be aborted at any point (the MCP abort tool). Status
+writes here never overwrite a terminal row, and the run stops at the next
+phase boundary once it finds its row closed.
 
 The module is import-light by default; Phase 2 imports the LLM agent only
 on use so tests that don't exercise the LLM path don't drag in the SDK.
@@ -58,6 +64,43 @@ def _inv_config() -> dict:
         return {}
 
 
+# Keys settings.yaml once shipped that nothing ever read. Rather than
+# pretend to honour them (a hard timeout can't stop a running thread or an
+# HTTP call already in flight, and there is no queue to bound: an alert
+# over max_concurrent_per_server gets 429), they are gone from
+# settings.yaml, and a config that still sets one is told so.
+_IGNORED_KEYS = {
+    "investigator": {
+        "queue_depth": "there is no queue; alerts over max_concurrent_per_server get 429",
+        "phase1_timeout_seconds": "Phase 1 is a few local SQLite reads",
+        "phase2_timeout_seconds": "Phase 2 is bounded by phase2_max_tool_rounds and the "
+                                  "tool caps",
+        "load_guard_cpu_threshold": "the load guard uses "
+                                    "load_guard_threads_running_threshold",
+    },
+    "webhooks": {
+        "callback_enabled": "findings go to the alerting channels, not to a callback URL",
+    },
+}
+_warned_ignored_keys: set[str] = set()
+
+
+def warn_ignored_config() -> None:
+    """Log once per process for each ignored key the config still sets."""
+    try:
+        from config import get_config
+        config = get_config()
+    except Exception:
+        return
+    for section, keys in _IGNORED_KEYS.items():
+        present = config.get(section) or {}
+        for key, why in keys.items():
+            name = f"{section}.{key}"
+            if key in present and name not in _warned_ignored_keys:
+                _warned_ignored_keys.add(name)
+                logger.warning(f"{name} is ignored ({why}); remove it from your config")
+
+
 # ---------------------------------------------------------------------------
 # Public entry
 # ---------------------------------------------------------------------------
@@ -68,6 +111,7 @@ def run_investigation(investigation_id: int) -> dict:
     row id. Returns a dict summary — primarily for tests; the real output
     is the mutated rows in `investigations` / `investigation_findings`.
     """
+    warn_ignored_config()
     inv = _load_investigation(investigation_id)
     if inv is None:
         logger.warning(f"run_investigation({investigation_id}): not found")
@@ -80,7 +124,8 @@ def run_investigation(investigation_id: int) -> dict:
         return {"status": "aborted", "reason": "missing_alert"}
 
     # Phase 1 — triage
-    _transition(investigation_id, status="phase1")
+    if not _transition(investigation_id, status="phase1"):
+        return _closed(investigation_id)
     try:
         triage = _phase1_triage(inv, alert)
     except Exception as e:
@@ -90,17 +135,19 @@ def run_investigation(investigation_id: int) -> dict:
 
     if not triage.get("proceed", True):
         # Clean, low-severity exit — still record what we know and dispatch.
-        _terminal(
+        if not _terminal(
             investigation_id,
             status="completed",
             root_cause_summary=triage.get("hypothesis") or "No issue detected",
             confidence=0.4,
-        )
+        ):
+            return _closed(investigation_id)
         _dispatch_findings(investigation_id, alert, triage_only=True, triage=triage)
         return {"status": "completed", "phase": 1}
 
     # Phase 2 — LLM
-    _transition(investigation_id, status="phase2")
+    if not _transition(investigation_id, status="phase2"):
+        return _closed(investigation_id)
     phase2 = _phase2_investigate(inv, alert, triage)
 
     # Decide whether to kick off Phase 3. If confidence is already very high
@@ -108,27 +155,38 @@ def run_investigation(investigation_id: int) -> dict:
     config = _inv_config()
     confidence_threshold = float(config.get("confidence_completion_threshold", 0.8) or 0.8)
     if phase2.get("confidence", 0.0) >= confidence_threshold:
-        _terminal(
+        if not _terminal(
             investigation_id,
             status="completed",
             root_cause_summary=phase2.get("root_cause") or triage.get("hypothesis"),
             confidence=phase2.get("confidence", 0.0),
             analysis_id=phase2.get("analysis_id"),
-        )
+        ):
+            return _closed(investigation_id)
         _dispatch_findings(investigation_id, alert, phase2=phase2, triage=triage)
         return {"status": "completed", "phase": 2}
 
-    # Otherwise schedule Phase 3. The sampler (CP5) is responsible for
+    # Otherwise Phase 3. The sampler (alerting/phase3.py) is responsible for
     # load-guard, budget, clearance, and terminal transitions.
-    _schedule_phase3(investigation_id)
-    _transition(
+    if not _transition(
         investigation_id,
         status="phase3",
         analysis_id=phase2.get("analysis_id"),
         root_cause_summary=phase2.get("root_cause") or triage.get("hypothesis"),
         confidence=phase2.get("confidence"),
-    )
-    return {"status": "phase3_scheduled", "phase": 2}
+    ):
+        return _closed(investigation_id)
+    if _schedule_phase3(investigation_id):
+        return {"status": "phase3_scheduled", "phase": 2}
+
+    # No scheduler in this process, so no Phase 3: finish on Phase 2's
+    # result. Left in 'phase3', the row would hold one of its server's
+    # max_concurrent_per_server slots until a scheduler restart swept it.
+    if not _terminal(investigation_id, status="completed"):
+        return _closed(investigation_id)
+    _write_phase3_note(investigation_id, "phase3_skipped: no scheduler in this process")
+    _dispatch_findings(investigation_id, alert, phase2=phase2, triage=triage)
+    return {"status": "completed", "phase": 2}
 
 
 # ---------------------------------------------------------------------------
@@ -353,7 +411,7 @@ def _phase2_fallback(
 def _build_phase2_prompt(
     alert: InboundAlert, triage: dict, budget: Budget
 ) -> str:
-    from agent.prompts import WEBHOOK_INVESTIGATION_PROMPT, INCIDENT_TRIGGERS
+    from agent.prompts import build_webhook_investigation_prompt, INCIDENT_TRIGGERS
 
     trigger_instructions = INCIDENT_TRIGGERS.get(
         alert.alert_type, INCIDENT_TRIGGERS.get("webhook_generic") or INCIDENT_TRIGGERS["default"]
@@ -362,7 +420,7 @@ def _build_phase2_prompt(
     correlation: MissingIndexCorrelation = triage["correlation"]
     correlation_md = correlation.to_markdown()
 
-    return WEBHOOK_INVESTIGATION_PROMPT.format(
+    return build_webhook_investigation_prompt(
         provider=alert.provider,
         alert_type=alert.alert_type,
         severity=alert.severity,
@@ -422,17 +480,43 @@ def _extract_confidence(text: str) -> float:
 # State transitions / persistence helpers
 # ---------------------------------------------------------------------------
 
-def _transition(investigation_id: int, **fields) -> None:
+def _transition(investigation_id: int, **fields) -> bool:
+    """Write `fields` unless the investigation is already terminal (aborted
+    meanwhile). False only when no open row matched; a failed
+    write is logged and treated as still open."""
     try:
-        writer.update_investigation(investigation_id, **fields)
+        return writer.update_investigation(investigation_id, only_open=True, **fields) > 0
     except Exception as e:
         logger.warning(f"investigation transition failed ({investigation_id}, {fields}): {e}")
+        return True  # unknown: carry on, as before the guard
 
 
-def _terminal(investigation_id: int, status: str, **fields) -> None:
+def _terminal(investigation_id: int, status: str, **fields) -> bool:
     fields.setdefault("status", status)
     fields.setdefault("ended_at", _now_iso())
-    _transition(investigation_id, **fields)
+    return _transition(investigation_id, **fields)
+
+
+def _closed(investigation_id: int) -> dict:
+    """Result of a run that found its investigation closed (aborted) under it."""
+    inv = _load_investigation(investigation_id)
+    status = inv["status"] if inv else "missing"
+    logger.info(f"run_investigation({investigation_id}): {status} meanwhile, stopping")
+    return {"status": status}
+
+
+def _write_phase3_note(investigation_id: int, note: str) -> None:
+    try:
+        writer.write_investigation_findings([{
+            "investigation_id": investigation_id,
+            "created_at": _now_iso(),
+            "phase": 3,
+            "kind": "evidence",
+            "severity": "info",
+            "content": json.dumps({"terminal_status": "completed", "note": note}),
+        }])
+    except Exception as e:
+        logger.debug(f"phase 3 note for {investigation_id} failed: {e}")
 
 
 def _load_investigation(investigation_id: int) -> dict | None:
@@ -528,38 +612,28 @@ def _safe_build_timeline(
 # Phase 3 scheduler hook (thin stub — CP5 provides the sampler body)
 # ---------------------------------------------------------------------------
 
-def _schedule_phase3(investigation_id: int) -> None:
+def _schedule_phase3(investigation_id: int) -> bool:
     """
-    Register the Phase 3 sampler on the existing APScheduler. CP5 implements
-    the sampler; here we just schedule the first tick.
+    Register the first Phase 3 tick (alerting/phase3.py) on this process's
+    APScheduler. False when there is none (API-only server, MCP sidecar,
+    CLI) or the job could not be added: then nothing would ever sample.
     """
     try:
         from scheduler.runner import _scheduler_instance
     except Exception:
         _scheduler_instance = None  # type: ignore[assignment]
 
+    if _scheduler_instance is None:
+        logger.info(f"No scheduler in this process; Phase 3 skipped for inv {investigation_id}")
+        return False
+
     config = _inv_config()
     interval = int(config.get("phase3_sampling_interval_seconds", 20) or 20)
     run_at = datetime.now(timezone.utc) + timedelta(seconds=interval)
 
-    writer.update_investigation(
-        investigation_id, phase3_next_run_at=run_at.isoformat()
-    )
-
-    if _scheduler_instance is None:
-        logger.info(
-            f"Phase 3 scheduled inline-only (no running scheduler) for inv {investigation_id}"
-        )
-        return
-
     try:
         from apscheduler.triggers.date import DateTrigger
-        from alerting.phase3 import phase3_sample  # lazy; module added in CP5
-    except Exception as e:
-        logger.info(f"Phase 3 sampler not available yet: {e}")
-        return
-
-    try:
+        from alerting.phase3 import phase3_sample
         _scheduler_instance.add_job(
             phase3_sample,
             trigger=DateTrigger(run_date=run_at),
@@ -571,11 +645,35 @@ def _schedule_phase3(investigation_id: int) -> None:
         )
     except Exception as e:
         logger.warning(f"Failed to schedule Phase 3 for inv {investigation_id}: {e}")
+        return False
+    _transition(investigation_id, phase3_next_run_at=run_at.isoformat())
+    return True
 
 
 # ---------------------------------------------------------------------------
 # Finding dispatch — reuse existing alerting channel infrastructure
 # ---------------------------------------------------------------------------
+
+_PHASE3_ENDINGS = {"max_duration_reached": "time cap"}
+
+
+def dispatch_phase3_findings(investigation_id: int, note: str | None,
+                             digest: str | None = None) -> None:
+    """Send the findings of an investigation Phase 3 has just completed
+    (alerting/phase3.py calls this after its 'completed' write went through).
+    """
+    inv = _load_investigation(investigation_id)
+    alert = _load_alert_for(inv) if inv else None
+    if alert is None:
+        return
+    ending = _PHASE3_ENDINGS.get(note or "") or (
+        "cleared" if (note or "").startswith("cleared:") else "ended")
+    _dispatch_findings(
+        investigation_id, alert,
+        phase2={"confidence": inv.get("confidence"), "analysis_id": inv.get("analysis_id")},
+        digest=digest, phase3_end=ending,
+    )
+
 
 def _dispatch_findings(
     investigation_id: int,
@@ -583,10 +681,17 @@ def _dispatch_findings(
     triage: dict | None = None,
     phase2: dict | None = None,
     triage_only: bool = False,
+    digest: str | None = None,
+    phase3_end: str | None = None,
 ) -> None:
     """
     Package findings as an `Alert` and send via the configured channels.
     Best-effort: channel failures must never prevent terminal transition.
+
+    Sent only while `alerting.enabled` is on (the master switch for every
+    outbound alert), and once per investigation: callers send only after
+    their own write closed the row (`_terminal()` / phase3's `_terminate()`
+    returned True), and a row closes once.
 
     SECURITY (P2-3): the outbound message is built from STRUCTURED fields
     ONLY — severity, alert type, server id, investigation id, confidence, the
@@ -607,6 +712,11 @@ def _dispatch_findings(
         logger.debug(f"dispatch: cannot import channel stack: {e}")
         return
 
+    alerting_cfg = get_config().get("alerting") or {}
+    if not alerting_cfg.get("enabled", False):
+        logger.debug(f"dispatch: alerting disabled, findings of #{investigation_id} not sent")
+        return
+
     sev = (phase2 or {}).get("severity") or alert.severity
 
     analysis_id = (phase2 or {}).get("analysis_id")
@@ -622,11 +732,13 @@ def _dispatch_findings(
     # data, not LLM free text, so it's safe in an allow-listed payload.
     correlation = (triage or {}).get("correlation")
     top_evidence = getattr(correlation, "top_evidence", None) if correlation is not None else None
-    digest_display = getattr(top_evidence, "digest", None) or "n/a"
+    digest = getattr(top_evidence, "digest", None) or digest
+    digest_display = digest or "n/a"
+    after = f" after sampling ({phase3_end})" if phase3_end else ""
 
     message = (
         f"[{sev}] {alert.alert_type} on {alert.server_id} — investigation "
-        f"#{investigation_id} complete (confidence {conf_display}). "
+        f"#{investigation_id} complete{after} (confidence {conf_display}). "
         f"Digest: {digest_display}. See dashboard/analysis #{analysis_id_display}."
     )
     context = {
@@ -637,8 +749,10 @@ def _dispatch_findings(
         "triage_only": triage_only,
         "confidence": confidence,
         "analysis_id": analysis_id,
-        "digest": top_evidence.digest if top_evidence is not None else None,
+        "digest": digest,
     }
+    if phase3_end:
+        context["phase3_end"] = phase3_end
 
     try:
         a = Alert(
@@ -652,7 +766,7 @@ def _dispatch_findings(
         return
 
     try:
-        channels = _build_channels(get_config().get("alerting", {}))
+        channels = _build_channels(alerting_cfg)
     except Exception as e:
         logger.debug(f"dispatch: _build_channels failed: {e}")
         return

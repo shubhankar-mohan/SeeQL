@@ -3,9 +3,15 @@
 import json
 import re
 import logging
+from api.digest_window import increases, latest_in_window, recent_vs_baseline, window_totals
 from api.query_helpers import query_rows, query_single
+from storage.schema_tables import current_tables_sql
 
 logger = logging.getLogger(__name__)
+
+_COUNTERS = ("exec_count", "total_time_sec", "rows_examined", "rows_sent", "full_scans",
+             "no_index_used")
+_LAST_24H = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')"
 
 
 # ---------------------------------------------------------------------------
@@ -74,35 +80,36 @@ def get_remediation(alert_type: str) -> dict:
 # Index suggestion engine
 # ---------------------------------------------------------------------------
 
-def suggest_indexes() -> list[dict]:
-    """Analyze queries and EXPLAIN captures to suggest indexes.
+def _server(server_id: str | None) -> str:
+    from api.query_helpers import resolve_server_id
+    return resolve_server_id(server_id)
+
+
+def suggest_indexes(server_id: str | None = None) -> list[dict]:
+    """Analyze one server's queries and EXPLAIN captures to suggest indexes
+    (the default server when `server_id` is None).
 
     Returns list of dicts:
         {table, columns, query_digest, query_text, reason, impact, create_sql,
          exec_count, avg_time, rows_examined, rows_sent, ratio, last_seen}
     """
+    sid = _server(server_id)
     suggestions = []
     seen_tables = set()  # avoid duplicate suggestions per table+columns
 
     # 1. Queries with high exam/sent ratio + full scans or no_index_used
-    problem_queries = query_rows("""
-        SELECT digest, digest_text, schema_name,
-               SUM(exec_count) as exec_count,
-               AVG(avg_time_sec) as avg_time_sec,
-               SUM(total_time_sec) as total_time_sec,
-               SUM(rows_examined) as rows_examined,
-               SUM(rows_sent) as rows_sent,
-               SUM(full_scans) as full_scans,
-               SUM(no_index_used) as no_index_used,
-               MAX(last_seen) as last_seen
-        FROM query_digest_snapshots
-        WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-24 hours')
-        GROUP BY digest
-        HAVING (SUM(full_scans) > 0 OR SUM(no_index_used) > 0
-                OR (SUM(rows_sent) > 0 AND CAST(SUM(rows_examined) AS REAL) / SUM(rows_sent) > 100))
-        ORDER BY SUM(total_time_sec) DESC
-        LIMIT 20
-    """)
+    # Counters are increases over the last 24h (api/digest_window.py).
+    problem_queries = query_rows(f"""
+        WITH agg AS ({window_totals(_COUNTERS, _LAST_24H, where="AND server_id = :sid")})
+        SELECT a.*, l.digest_text, l.schema_name, l.last_seen
+        FROM (SELECT * FROM agg
+              WHERE full_scans > 0 OR no_index_used > 0
+                 OR (rows_sent > 0 AND CAST(rows_examined AS REAL) / rows_sent > 100)
+              ORDER BY total_time_sec DESC, digest LIMIT 20) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window(
+            "a.digest", _LAST_24H, where="AND +server_id = :sid")}
+        ORDER BY a.total_time_sec DESC, a.digest
+    """, {"sid": sid})
 
     for q in problem_queries:
         table, columns = _extract_table_and_where_columns(q["digest_text"])
@@ -115,13 +122,13 @@ def suggest_indexes() -> list[dict]:
         # Check EXPLAIN for this query
         explain = query_single("""
             SELECT explain_json FROM explain_captures
-            WHERE digest = ? ORDER BY captured_at DESC LIMIT 1
-        """, (q["digest"],))
+            WHERE digest = ? AND +server_id = ? ORDER BY captured_at DESC LIMIT 1
+        """, (q["digest"], sid))
 
         explain_detail = _parse_explain_for_index(explain)
 
         if columns and key not in seen_tables:
-            schema = q.get("schema_name") or _guess_schema(table)
+            schema = q.get("schema_name") or _guess_schema(table, sid)
             full_table = f"`{schema}`.`{table}`" if schema else f"`{table}`"
             idx_name = f"idx_{'_'.join(columns[:3])}"
             col_list = ", ".join(f"`{c}`" for c in columns)
@@ -177,11 +184,13 @@ def suggest_indexes() -> list[dict]:
         SELECT digest, digest_text, schema_name, explain_json,
                total_time_sec, avg_time_sec, exec_count
         FROM explain_captures
-        WHERE explain_json LIKE '%"access_type": "ALL"%'
-           OR explain_json LIKE '%"access_type":"ALL"%'
+        WHERE server_id = ?
+          AND captured_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
+          AND (explain_json LIKE '%"access_type": "ALL"%'
+               OR explain_json LIKE '%"access_type":"ALL"%')
         ORDER BY total_time_sec DESC
         LIMIT 10
-    """)
+    """, (sid,))
 
     for ec in full_scan_explains:
         table, columns = _extract_table_and_where_columns(ec["digest_text"])
@@ -192,7 +201,7 @@ def suggest_indexes() -> list[dict]:
             continue
 
         if columns:
-            schema = ec.get("schema_name") or _guess_schema(table)
+            schema = ec.get("schema_name") or _guess_schema(table, sid)
             full_table = f"`{schema}`.`{table}`" if schema else f"`{table}`"
             idx_name = f"idx_{'_'.join(columns[:3])}"
             col_list = ", ".join(f"`{c}`" for c in columns)
@@ -218,30 +227,24 @@ def suggest_indexes() -> list[dict]:
     return suggestions
 
 
-def get_queries_to_optimize() -> list[dict]:
-    """Get top queries that need optimization, ranked by total time wasted.
+def get_queries_to_optimize(server_id: str | None = None) -> list[dict]:
+    """Get one server's top queries that need optimization, ranked by total
+    time wasted (the default server when `server_id` is None).
 
     Returns list of dicts with query info + specific recommendations.
     """
+    sid = _server(server_id)
     results = []
 
-    queries = query_rows("""
-        SELECT digest, digest_text, schema_name,
-               SUM(exec_count) as exec_count,
-               AVG(avg_time_sec) as avg_time_sec,
-               SUM(total_time_sec) as total_time_sec,
-               SUM(rows_examined) as rows_examined,
-               SUM(rows_sent) as rows_sent,
-               SUM(full_scans) as full_scans,
-               SUM(no_index_used) as no_index_used,
-               MAX(last_seen) as last_seen,
-               MIN(snapshot_time) as first_seen
-        FROM query_digest_snapshots
-        WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-24 hours')
-        GROUP BY digest
-        ORDER BY SUM(total_time_sec) DESC
-        LIMIT 15
-    """)
+    # Counters are increases over the last 24h (api/digest_window.py).
+    queries = query_rows(f"""
+        WITH agg AS ({window_totals(_COUNTERS, _LAST_24H, where="AND server_id = :sid")})
+        SELECT a.*, a.first_snapshot AS first_seen, l.digest_text, l.schema_name, l.last_seen
+        FROM (SELECT * FROM agg ORDER BY total_time_sec DESC, digest LIMIT 15) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window(
+            "a.digest", _LAST_24H, where="AND +server_id = :sid")}
+        ORDER BY a.total_time_sec DESC, a.digest
+    """, {"sid": sid})
 
     for q in queries:
         ratio = q["rows_examined"] / q["rows_sent"] if q["rows_sent"] and q["rows_sent"] > 0 else 0
@@ -250,8 +253,8 @@ def get_queries_to_optimize() -> list[dict]:
         # Check EXPLAIN
         explain = query_single("""
             SELECT explain_json FROM explain_captures
-            WHERE digest = ? ORDER BY captured_at DESC LIMIT 1
-        """, (q["digest"],))
+            WHERE digest = ? AND +server_id = ? ORDER BY captured_at DESC LIMIT 1
+        """, (q["digest"], sid))
 
         has_full_scan = False
         if explain and explain.get("explain_json"):
@@ -275,23 +278,13 @@ def get_queries_to_optimize() -> list[dict]:
         if q["avg_time_sec"] and q["avg_time_sec"] > 1.0:
             recommendations.append(f"Avg {q['avg_time_sec']:.2f}s is slow — consider query rewrite or caching")
 
-        # Check regression
-        regression = query_single("""
-            WITH recent AS (
-                SELECT AVG(avg_time_sec) as recent_avg
-                FROM query_digest_snapshots
-                WHERE digest = ? AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-            ),
-            baseline AS (
-                SELECT AVG(avg_time_sec) as baseline_avg
-                FROM query_digest_snapshots
-                WHERE digest = ? AND datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
-            )
-            SELECT recent_avg, baseline_avg,
-                   recent_avg / NULLIF(baseline_avg, 0) as factor
-            FROM recent, baseline
+        # Check regression: last hour vs the week before, from counter
+        # increases (api/digest_window.py).
+        regression = query_single(f"""
+            SELECT recent_avg, baseline_avg, recent_avg / baseline_avg as factor
+            FROM ({recent_vs_baseline("AND digest = ? AND +server_id = ?")})
             WHERE baseline_avg > 0
-        """, (q["digest"], q["digest"]))
+        """, (q["digest"], sid))
 
         if regression and regression.get("factor") and regression["factor"] >= 3.0:
             recommendations.append(
@@ -300,20 +293,22 @@ def get_queries_to_optimize() -> list[dict]:
             )
 
         # Get frequency stats
-        freq = query_single("""
+        # Executions in the last 1h/24h/7d: increases of the cumulative
+        # count, each counted at the snapshot that measured it.
+        freq = query_single(f"""
             SELECT
-                SUM(CASE WHEN datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour') THEN exec_count ELSE 0 END) as last_1h,
-                SUM(CASE WHEN datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-24 hours') THEN exec_count ELSE 0 END) as last_24h,
-                SUM(exec_count) as last_7d
-            FROM query_digest_snapshots
-            WHERE digest = ?
-        """, (q["digest"],))
+                COALESCE(SUM(CASE WHEN snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour') THEN d_exec_count END), 0) as last_1h,
+                COALESCE(SUM(CASE WHEN snapshot_time >= {_LAST_24H} THEN d_exec_count END), 0) as last_24h,
+                COALESCE(SUM(d_exec_count), 0) as last_7d
+            FROM ({increases(["exec_count"], "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')",
+                             where="AND digest = ? AND +server_id = ?")})
+        """, (q["digest"], sid))
 
         # Get index suggestion
         table, columns = _extract_table_and_where_columns(q["digest_text"])
         index_sql = ""
         if columns and table:
-            schema = q.get("schema_name") or _guess_schema(table)
+            schema = q.get("schema_name") or _guess_schema(table, sid)
             full_table = f"`{schema}`.`{table}`" if schema else f"`{table}`"
             idx_name = f"idx_{'_'.join(columns[:3])}"
             col_list = ", ".join(f"`{c}`" for c in columns)
@@ -405,13 +400,14 @@ def _extract_table_and_where_columns(digest_text: str) -> tuple[str, list[str]]:
     return (table, columns[:5])  # limit to 5 columns max
 
 
-def _guess_schema(table: str) -> str:
-    """Try to find schema for a table from schema_snapshots."""
-    row = query_single("""
-        SELECT table_schema FROM schema_snapshots
+def _guess_schema(table: str, server_id: str | None = None) -> str:
+    """Find the schema of a table among the server's current tables."""
+    server_id = _server(server_id)
+    row = query_single(f"""
+        SELECT table_schema FROM ({current_tables_sql()})
         WHERE table_name = ?
-        ORDER BY snapshot_time DESC LIMIT 1
-    """, (table,))
+        LIMIT 1
+    """, (server_id, server_id, table))
     return row["table_schema"] if row else ""
 
 

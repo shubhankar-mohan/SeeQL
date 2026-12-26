@@ -11,7 +11,9 @@ Uses APScheduler to run collection loops at configured intervals:
 Multi-server fleet resilience (P1b-4): each loop runs its servers
 concurrently (a ThreadPoolExecutor, up to 4 at once) so one slow or
 unreachable server cannot starve the others within a single cycle — see
-_run_loop_over_servers. A server that fails EVERY collector for 3
+_run_loop_over_servers. A loop waits for its servers for at most 90% of its
+interval; a server still running then finishes in the background and is
+skipped by that loop until it has. A server that fails EVERY collector for 3
 consecutive cycles trips a per-server circuit breaker and is skipped
 entirely for `scheduler.circuit_reset_cycles` (default 10) further cycles,
 instead of being retried (and re-timing-out) every time.
@@ -24,7 +26,7 @@ checkpointed (TRUNCATE) to guarantee no pending writes are lost on restart.
 import logging
 import signal
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.interval import IntervalTrigger
@@ -33,7 +35,7 @@ from collectors.fast_loop import run_fast_loop
 from collectors.medium_loop import run_medium_loop
 from collectors.slow_loop import run_slow_loop
 from config import get_config, get_intervals
-from storage.retention import run_retention_cleanup
+from storage.retention import retention_first_run_at, run_retention_cleanup
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,21 @@ _server_failures: dict[str, int] = {}
 _server_skip_until: dict[str, int] = {}
 _cycle_count = 0
 _circuit_lock = threading.Lock()
+
+# (loop name, server_id) -> that server's run of that loop, until it is done.
+# A loop stops waiting for its servers after _loop_budget() seconds; a server
+# still running then is not started again by that loop until it finishes.
+_in_flight: dict[tuple[str, str], Future] = {}
+_in_flight_lock = threading.Lock()
+_BUDGET_SHARE = 0.9
+_DEFAULT_INTERVALS = {"fast": 30, "medium": 300, "slow": 1800}
+
+
+def _loop_budget(loop_name: str) -> float:
+    """Seconds a loop waits for its servers: 90% of its interval, so the
+    loop returns before its next run is due."""
+    interval = get_intervals().get(f"{loop_name}_loop", _DEFAULT_INTERVALS.get(loop_name, 60))
+    return _BUDGET_SHARE * float(interval)
 
 
 def _install_signal_handlers():
@@ -211,6 +228,14 @@ def _run_loop_over_servers(run_loop_fn, loop_name: str, per_server_hook=None) ->
         if _is_circuit_open(ctx.server_id, cycle):
             logger.debug(f"{label} loop: circuit open for {ctx.server_id}, skipping this cycle")
             continue
+        with _in_flight_lock:
+            running = _in_flight.get((loop_name, ctx.server_id))
+        if running is not None and not running.done():
+            logger.warning(
+                f"{label} loop: {ctx.server_id} is still running from an earlier "
+                f"cycle; skipping it this cycle"
+            )
+            continue
         eligible.append(ctx)
 
     if not eligible:
@@ -239,14 +264,41 @@ def _run_loop_over_servers(run_loop_fn, loop_name: str, per_server_hook=None) ->
             except Exception as e:
                 logger.error(f"{label} loop post-hook failed for {sid}: {e}")
 
-    with ThreadPoolExecutor(max_workers=min(4, len(eligible))) as pool:
-        futures = {pool.submit(_process, ctx): ctx.server_id for ctx in eligible}
-        for future in as_completed(futures):
-            sid = futures[future]
-            try:
-                future.result()
-            except Exception as e:
-                logger.error(f"{label} loop: unexpected error processing {sid}: {e}")
+    pool = ThreadPoolExecutor(max_workers=min(4, len(eligible)),
+                              thread_name_prefix=f"seeql-{loop_name}")
+    futures = {}
+    with _in_flight_lock:
+        for ctx in eligible:
+            future = pool.submit(_process, ctx)
+            futures[future] = ctx.server_id
+            _in_flight[(loop_name, ctx.server_id)] = future
+    # Don't block on the pool: a server still running after the budget
+    # finishes in its worker thread while this loop returns.
+    pool.shutdown(wait=False)
+
+    budget = _loop_budget(loop_name)
+    done, not_done = wait(futures, timeout=budget)
+    for future in done:
+        try:
+            future.result()
+        except Exception as e:
+            logger.error(f"{label} loop: unexpected error processing {futures[future]}: {e}")
+    if not_done:
+        logger.warning(
+            f"{label} loop: {sorted(futures[f] for f in not_done)} still running after "
+            f"{budget:.0f}s; not waiting for them, they are skipped until they finish"
+        )
+
+
+def wait_for_collection(timeout: float) -> bool:
+    """Wait up to `timeout` seconds for server runs a loop stopped waiting
+    for (shutdown, before the final WAL checkpoint). True if none is left."""
+    with _in_flight_lock:
+        pending = [f for f in _in_flight.values() if not f.done()]
+    if not pending:
+        return True
+    _, not_done = wait(pending, timeout=timeout)
+    return not not_done
 
 
 def _run_alerts(loop_name: str = "fast"):
@@ -286,8 +338,10 @@ def _run_medium():
 def _run_anomaly_pipeline(server_id: str):
     """Detect anomalies, persist them, and group them into incident windows.
 
-    The detection call is cached (see alerting.anomaly._detect_cache) so the
-    subsequent evaluate_anomaly() call in _run_alerts() is free.
+    Detection always does a fresh baseline pass here (max_age_seconds=0) and
+    caches it per server (see alerting.anomaly._detect_cache); the
+    anomaly_detection rule in the _run_alerts("medium") that follows reuses
+    it instead of querying again.
     """
     try:
         from alerting.anomaly import detect_anomalies
@@ -298,7 +352,7 @@ def _run_anomaly_pipeline(server_id: str):
         return
 
     try:
-        results = detect_anomalies(server_id=server_id)
+        results = detect_anomalies(server_id=server_id, max_age_seconds=0)
     except Exception as e:
         logger.warning(f"Anomaly detection failed for {server_id}: {e}")
         return
@@ -360,8 +414,64 @@ def _derive_trigger_type(incident_id: int) -> str:
     return _METRIC_TO_TRIGGER_TYPE.get(metric, "default")
 
 
+DEFAULT_INCIDENT_ANALYSIS_COOLDOWN_MINUTES = 60
+
+
+def _last_incident_analysis_within(server_id: str, minutes: int) -> str | None:
+    """analyzed_at of this server's newest incident analysis in the last
+    `minutes`, or None. Read from agent_analyses (not kept in memory) so the
+    cooldown survives a restart; bounded by the (server_id, analyzed_at)
+    index to the cooldown window."""
+    from datetime import datetime, timedelta, timezone
+
+    from storage.connection import get_mon_reader
+    since = (datetime.now(timezone.utc).replace(tzinfo=None)
+             - timedelta(minutes=minutes)).isoformat()
+    with get_mon_reader() as conn:
+        row = conn.execute(
+            "SELECT MAX(analyzed_at) AS last FROM agent_analyses "
+            "WHERE server_id = ? AND analyzed_at >= ? AND analysis_type = 'incident'",
+            (server_id, since),
+        ).fetchone()
+    return row["last"] if row else None
+
+
+def _incidents_to_analyze(server_id: str, incident_ids: list[int]) -> list[int]:
+    """Apply `agent.incident_analysis_cooldown_minutes` (default 60, 0 = off):
+    at most one incident analysis per server per cooldown. Within one call
+    only the newest incident is analyzed — the analysis reads the server's
+    current state, so it describes the newest one best. Skipped incidents
+    stay 'detected' and still appear in the routine analysis's state report."""
+    cooldown = int(
+        get_config().get("agent", {}).get(
+            "incident_analysis_cooldown_minutes", DEFAULT_INCIDENT_ANALYSIS_COOLDOWN_MINUTES
+        ) or 0
+    )
+    if cooldown <= 0 or not incident_ids:
+        return incident_ids
+    try:
+        last = _last_incident_analysis_within(server_id, cooldown)
+    except Exception as e:
+        logger.debug(f"Incident-analysis cooldown lookup failed for {server_id}: {e}")
+        last = None
+    if last:
+        logger.info(
+            f"Skipping incident analysis for {incident_ids} on {server_id}: last incident "
+            f"analysis at {last}, within agent.incident_analysis_cooldown_minutes={cooldown}"
+        )
+        return []
+    if len(incident_ids) > 1:
+        logger.info(
+            f"Analyzing only incident {incident_ids[-1]} of {incident_ids} on {server_id} "
+            f"(agent.incident_analysis_cooldown_minutes={cooldown})"
+        )
+    return incident_ids[-1:]
+
+
 def _trigger_incident_analyses(server_id: str, incident_ids: list[int]):
-    """Fire an LLM "incident" analysis for each newly-created incident window.
+    """Fire an LLM "incident" analysis for newly-created incident windows,
+    at most one per server per `agent.incident_analysis_cooldown_minutes`
+    (see _incidents_to_analyze).
 
     The resulting analysis is linked back to its incident_windows row
     (status -> "analyzed") inside `agent.llm_agent._parse_and_store`, since
@@ -375,6 +485,7 @@ def _trigger_incident_analyses(server_id: str, incident_ids: list[int]):
     if not get_config().get("agent", {}).get("enabled", False):
         return
 
+    incident_ids = _incidents_to_analyze(server_id, incident_ids)
     for incident_id in incident_ids:
         try:
             from agent.llm_agent import run_analysis
@@ -450,10 +561,18 @@ def create_scheduler() -> BackgroundScheduler:
         name="Slow Loop (schema snapshots, DDL detection, indexes, variables)",
     )
 
-    # Daily retention cleanup
+    # Retention: first run a few minutes after start (retention.start_delay_seconds),
+    # then daily. A bare interval trigger first fired a full day after start,
+    # and every restart reset that clock. No misfire grace: a first run delayed
+    # by a long startup or a busy pool still runs instead of waiting a day.
+    # max_instances=1 + coalesce: two runs never overlap.
     scheduler.add_job(
         _run_retention,
         trigger=IntervalTrigger(seconds=intervals.get("retention_loop", 86400)),
+        next_run_time=retention_first_run_at(),
+        misfire_grace_time=None,
+        max_instances=1,
+        coalesce=True,
         id="retention_loop",
         name="Retention Cleanup (delete old data)",
     )
@@ -470,6 +589,25 @@ def create_scheduler() -> BackgroundScheduler:
         )
 
     return scheduler
+
+
+def run_startup_tasks() -> None:
+    """Startup work shared by `seeql run` (run_scheduler) and `seeql serve`
+    (main.cmd_api): one initial collection, then abort investigations that
+    were mid-flight when the process died. Without the sweep they sit in
+    phase1/phase2/phase3 forever with no scheduler job backing them.
+    """
+    logger.info("Running initial collection...")
+    _run_fast()
+    _run_medium()
+    _run_slow()
+    logger.info("Initial collection complete.")
+
+    try:
+        from alerting.phase3 import sweep_stale_investigations
+        sweep_stale_investigations(max_age_minutes=10)
+    except Exception as e:
+        logger.warning(f"Stale-investigation sweep failed: {e}")
 
 
 def run_scheduler():
@@ -490,21 +628,7 @@ def run_scheduler():
     logger.info(f"  Medium loop: every {intervals.get('medium_loop', 300)}s")
     logger.info(f"  Slow loop:   every {intervals.get('slow_loop', 1800)}s")
 
-    # Initial run on startup
-    logger.info("Running initial collection...")
-    _run_fast()
-    _run_medium()
-    _run_slow()
-    logger.info("Initial collection complete.")
-
-    # Abort any investigations that were mid-flight when the process died —
-    # otherwise they sit in phase1/phase2/phase3 forever with no scheduler
-    # job backing them.
-    try:
-        from alerting.phase3 import sweep_stale_investigations
-        sweep_stale_investigations(max_age_minutes=10)
-    except Exception as e:
-        logger.debug(f"Skipping investigation sweep: {e}")
+    run_startup_tasks()
 
     _install_signal_handlers()
     scheduler.start()
@@ -523,5 +647,7 @@ def run_scheduler():
             scheduler.shutdown(wait=True)
         except Exception as e:
             logger.warning(f"Scheduler shutdown error: {e}")
+        if not wait_for_collection(timeout=60):
+            logger.warning("A server's collection was still running at shutdown")
         _flush_sqlite()
         logger.info("Scheduler stopped cleanly.")

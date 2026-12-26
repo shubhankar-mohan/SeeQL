@@ -5,6 +5,7 @@ POST /webhooks/{provider}
   - Verifies the provider-specific signature over the RAW request body
     (always before JSON parsing).
   - Normalizes the payload to an InboundAlert via the provider's adapter.
+  - Refuses (422) an alert that names no monitored server.
   - Dedups on (provider, external_id) within `webhooks.dedup_window_minutes`.
   - Caps concurrent open investigations per server.
   - Persists `inbound_alerts` + `investigations` rows and schedules the
@@ -12,6 +13,8 @@ POST /webhooks/{provider}
 
 Rate-limiting is a process-local token bucket per provider (good enough for
 a single-replica API; callers already have their own rate-limits upstream).
+Several workers each keep their own buckets, multiplying the limit; see
+docs/api.md.
 """
 
 import json
@@ -19,11 +22,12 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone, timedelta
-from typing import Any, Mapping
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request, status
 
 from alerting.inbound import get_adapter
+from api.auth import configured_secret
 from storage import writer
 from storage.connection import get_mon_reader
 
@@ -67,6 +71,18 @@ def _take_token(store: dict, key: str, rate_per_minute: int) -> bool:
             b["tokens"] -= 1.0
             return True
         return False
+
+
+def _rate_per_minute(cfg: dict, key: str, default: int) -> int:
+    """A rate limit from config: 0 turns it off; a missing, negative or
+    non-numeric value means `default`."""
+    try:
+        rate = int(cfg.get(key))
+    except (TypeError, ValueError):
+        if cfg.get(key) is not None:
+            logger.warning(f"webhooks.{key}: {cfg.get(key)!r} is not a number, using {default}")
+        return default
+    return default if rate < 0 else rate
 
 
 def _check_rate_limit(provider: str, rate_per_minute: int) -> bool:
@@ -122,6 +138,53 @@ def _inv_cfg() -> dict:
 
 def _provider_cfg(provider: str) -> dict:
     return dict((_webhook_cfg().get("providers") or {}).get(provider) or {})
+
+
+def _oidc_configured(provider: str, prov_cfg: dict) -> bool:
+    """GCP can authenticate with Google-signed OIDC instead of the HMAC
+    secret, once both an audience and an allowed service account are set
+    (the same test alerting/inbound/gcp.py applies)."""
+    return (provider == "gcp" and bool(prov_cfg.get("oidc_audience"))
+            and bool(prov_cfg.get("oidc_allowed_sa")))
+
+
+# ---------------------------------------------------------------------------
+# Which server
+# ---------------------------------------------------------------------------
+
+def _monitored_server(name: str) -> str | None:
+    """The configured, active server an inbound alert names: by server_id,
+    or a Cloud SQL server by its `project_id:cloud_sql_instance_id` database
+    id (the resource label GCP alerts carry). None if it names no such server.
+
+    Only these get an investigation, so the per-server concurrency cap also
+    bounds the total: an invented server_id can't open a fresh slot.
+    """
+    servers = _active_servers()
+    for s in servers:
+        if s.server_id == name:
+            return s.server_id
+    for s in servers:
+        gcp = s.gcp_config or {}
+        if (gcp.get("project_id") and gcp.get("cloud_sql_instance_id")
+                and name == f"{gcp['project_id']}:{gcp['cloud_sql_instance_id']}"):
+            return s.server_id
+    return None
+
+
+def _active_servers() -> list:
+    from config.server_registry import get_server_registry
+    return get_server_registry().get_active_servers()
+
+
+def _default_server_id(prov_cfg: dict) -> str:
+    """Where an alert that names no server goes: the provider's
+    default_server_id, else the primary server."""
+    configured = str(prov_cfg.get("default_server_id") or "").strip()
+    if configured:
+        return configured
+    from config.server_registry import get_server_registry
+    return get_server_registry().get_default_server_id()
 
 
 # ---------------------------------------------------------------------------
@@ -236,6 +299,10 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     cfg = _webhook_cfg()
     if not cfg.get("enabled", False):
         raise HTTPException(status_code=404, detail="webhooks disabled")
+    from alerting.investigator import warn_ignored_config
+    warn_ignored_config()
+    if not _inv_cfg().get("enabled", True):
+        raise HTTPException(status_code=503, detail="investigator disabled")
 
     prov_cfg = _provider_cfg(provider)
     if not prov_cfg.get("enabled", False):
@@ -251,17 +318,25 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     # set webhooks.trust_proxy=true so the real client IP is read from
     # X-Forwarded-For (otherwise all requests share the proxy's single bucket).
     client_ip = _resolve_client_ip(request, bool(cfg.get("trust_proxy", False)))
-    ip_rate = int(cfg.get("ip_rate_limit_per_minute", 240) or 240)
+    ip_rate = _rate_per_minute(cfg, "ip_rate_limit_per_minute", 240)
     if not _check_ip_rate_limit(client_ip, ip_rate):
         raise HTTPException(status_code=429, detail="rate limit exceeded")
+
+    # An unset secret is refused, never used: the loader keeps an unresolved
+    # ${VAR} placeholder as text, and that text is public in settings.yaml.
+    secret = configured_secret(prov_cfg.get("secret"))
+    if secret is None and not _oidc_configured(provider, prov_cfg):
+        logger.error(f"webhook {provider}: refused, no secret configured; set "
+                     f"webhooks.providers.{provider}.secret (its ${{...}} variable is unset)")
+        raise HTTPException(status_code=503,
+                            detail=f"provider '{provider}' has no secret configured")
 
     # RAW body first — signature verification MUST happen before JSON parse.
     body: bytes = await request.body()
     headers: dict[str, str] = dict(request.headers)
 
-    secret = str(prov_cfg.get("secret") or "")
     try:
-        verified = adapter.verify_signature(body, headers, secret)
+        verified = adapter.verify_signature(body, headers, secret or "")
     except Exception as e:
         logger.warning(f"signature verify raised for {provider}: {e}")
         verified = False
@@ -272,7 +347,7 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     # Rate-limit AFTER authentication only. Consuming a token before verifying
     # the signature lets unauthenticated garbage drain the per-provider bucket
     # and 429 legitimate signed alerts. Only authenticated requests pay.
-    rate = int(cfg.get("rate_limit_per_minute", 60) or 60)
+    rate = _rate_per_minute(cfg, "rate_limit_per_minute", 60)
     if not _check_rate_limit(provider, rate):
         raise HTTPException(status_code=429, detail="rate limit exceeded")
 
@@ -284,7 +359,7 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     # Normalize (each adapter has a slightly different kwarg set).
     normalize_kwargs: dict[str, Any] = {
         "headers": headers,
-        "provider_default_server_id": prov_cfg.get("default_server_id"),
+        "provider_default_server_id": _default_server_id(prov_cfg),
     }
     if provider == "gcp":
         normalize_kwargs["policy_map"] = prov_cfg.get("policy_map") or {}
@@ -294,6 +369,15 @@ async def receive_webhook(provider: str, request: Request) -> dict:
         # Some adapters may not accept every kwarg (e.g., older signatures).
         alert = adapter.normalize(payload, headers=headers)
     alert.signature_verified = True
+
+    server_id = _monitored_server(alert.server_id)
+    if server_id is None:
+        named = str(alert.server_id)[:100]
+        logger.warning(f"webhook {provider}: refused, server_id {named!r} is not a monitored "
+                       f"server (configured: {[s.server_id for s in _active_servers()]})")
+        raise HTTPException(status_code=422,
+                            detail=f"server_id {named!r} is not a monitored server")
+    alert.server_id = server_id
 
     # Dedup
     dedup_minutes = int(cfg.get("dedup_window_minutes", 5) or 5)

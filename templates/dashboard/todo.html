@@ -168,7 +168,7 @@
                                 </div>
                                 <div class="text-xs text-pencil/60 truncate font-mono mt-1">{{ q.query_text }}</div>
                                 <div class="flex flex-wrap gap-3 mt-0.5 text-xs text-pencil/40">
-                                    <span>avg: {{ "%.4f"|format(q.avg_time) }}s</span>
+                                    <span>avg: {% if q.avg_time is not none %}{{ "%.4f"|format(q.avg_time) }}s{% else %}n/a{% endif %}</span>
                                     <span>1h: {{ "{:,}".format(q.freq_1h) }}</span>
                                     <span>24h: {{ "{:,}".format(q.freq_24h) }}</span>
                                     <span>7d: {{ "{:,}".format(q.freq_7d) }}</span>
@@ -179,15 +179,17 @@
                         <div x-show="open" x-transition class="mt-2 pt-2 border-t border-dashed border-pen/20 space-y-2">
                             <!-- Frequency trend chart -->
                             <div class="bg-paper border border-dashed border-erased p-2 wobbly-sm" style="position: relative; height: 120px;">
-                                <canvas id="freq-{{ q.digest[:8] }}"></canvas>
+                                <canvas id="freq-{{ loop.index }}"></canvas>
                             </div>
                             <script>
                                 (function() {
-                                    fetch('/api/v1/queries/{{ q.digest }}/frequency?range=24h')
+                                    {#- Stored values reach a script only through tojson. -#}
+                                    var digest = {{ q.digest|tojson }};
+                                    fetch(SeeQL.withServer('/api/v1/queries/' + encodeURIComponent(digest) + '/frequency?range=24h'))
                                         .then(r => r.json())
                                         .then(data => {
                                             if (!data.length) return;
-                                            SeeQL.createChart('freq-{{ q.digest[:8] }}', {
+                                            SeeQL.createChart({{ ('freq-' ~ loop.index)|tojson }}, {
                                                 type: 'bar',
                                                 data: {
                                                     labels: data.map(d => SeeQL.formatTime(d.hour)),
@@ -310,7 +312,9 @@
                         <span>{{ t.table_schema }}.{{ t.table_name }}</span>
                         <div class="relative group flex-shrink-0">
                             <code class="text-xs bg-blue-50 border border-pen/20 px-1">ADD PK</code>
-                            <button onclick="SeeQL.copyToClipboard('ALTER TABLE `{{ t.table_schema }}`.`{{ t.table_name }}` ADD COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST;', this)" class="copy-btn ml-1 p-0.5 border border-pencil/30 bg-white opacity-60 hover:opacity-100" title="Copy ALTER TABLE"><svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg></button>
+                            {#- Copy text from textContent: data in an onclick runs as script. -#}
+                            <code class="hidden">ALTER TABLE `{{ t.table_schema|replace('`', '``') }}`.`{{ t.table_name|replace('`', '``') }}` ADD COLUMN id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY FIRST;</code>
+                            <button onclick="SeeQL.copyToClipboard(this.previousElementSibling.textContent, this)" class="copy-btn ml-1 p-0.5 border border-pencil/30 bg-white opacity-60 hover:opacity-100" title="Copy ALTER TABLE"><svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg></button>
                         </div>
                     </div>
                     {% endfor %}

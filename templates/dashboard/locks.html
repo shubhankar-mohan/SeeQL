@@ -11,7 +11,7 @@
     <!-- Current Lock Waits (auto-refresh) -->
     <div class="bg-white border-[3px] border-pencil p-5 md:p-6 shadow-hard wobbly-md tack"
          style="transform: rotate(0.3deg);"
-         hx-get="/dashboard/partials/current-locks" hx-trigger="every 30s" hx-swap="innerHTML">
+         hx-get="/dashboard/partials/current-locks?server={{ current_server_id|urlencode }}" hx-trigger="every 30s" hx-swap="innerHTML">
         {% include "partials/current_locks.html" %}
     </div>
 
@@ -29,7 +29,7 @@
     <!-- Active Transactions (auto-refresh) -->
     <div class="bg-white border-[3px] border-pencil p-5 md:p-6 shadow-hard wobbly tape"
          style="transform: rotate(-0.4deg);"
-         hx-get="/dashboard/partials/active-transactions" hx-trigger="every 30s" hx-swap="innerHTML">
+         hx-get="/dashboard/partials/active-transactions?server={{ current_server_id|urlencode }}" hx-trigger="every 30s" hx-swap="innerHTML">
         {% include "partials/active_transactions.html" %}
     </div>
 
@@ -79,7 +79,7 @@
 {% block scripts %}
 <script>
 document.addEventListener('DOMContentLoaded', function() {
-    fetch('/api/v1/locks/history?range=24h&bucket=5m')
+    fetch(SeeQL.withServer('/api/v1/locks/history?range=24h&bucket=5m'))
         .then(r => r.json())
         .then(data => {
             SeeQL.createChart('lock-history-chart', {

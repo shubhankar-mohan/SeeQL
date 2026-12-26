@@ -199,19 +199,23 @@ class TestStateBuilderGoldenRender:
         )
 
         # --- 6. Query regression: baseline 3 days ago (0.02s) -> recent
-        #        5 min ago (0.60s) = 30.0x slower. These two rows also feed
-        #        the (bonus, asserted below) "30-Day Trends" line since both
-        #        fall in the last 30 days on different calendar dates.
-        raw.execute(
-            """INSERT INTO query_digest_snapshots
-               (snapshot_time, server_id, digest, digest_text, schema_name,
-                exec_count, total_time_sec, avg_time_sec, max_time_sec,
-                rows_examined, rows_sent)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-            (_iso(now - timedelta(days=3)), "default", "0xREGRESSED0001",
-             "SELECT * FROM sessions WHERE token = ?", "shop",
-             50, 1.0, 0.02, 0.05, 500, 50),
-        )
+        #        5 min ago (0.60s) = 30.0x slower. Counters are cumulative:
+        #        the 4-day-old first snapshot only anchors the next one's
+        #        increase. These rows also feed the (bonus, asserted below)
+        #        "30-Day Trends" line since both increases fall in the last
+        #        30 days on different calendar dates.
+        for when, execs, total in ((now - timedelta(days=4), 1000, 20.0),
+                                   (now - timedelta(days=3), 1050, 21.0)):
+            raw.execute(
+                """INSERT INTO query_digest_snapshots
+                   (snapshot_time, server_id, digest, digest_text, schema_name,
+                    exec_count, total_time_sec, avg_time_sec, max_time_sec,
+                    rows_examined, rows_sent)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                (_iso(when), "default", "0xREGRESSED0001",
+                 "SELECT * FROM sessions WHERE token = ?", "shop",
+                 execs, total, 0.02, 0.05, 500, 50),
+            )
         raw.execute(
             """INSERT INTO query_digest_snapshots
                (snapshot_time, server_id, digest, digest_text, schema_name,
@@ -220,7 +224,7 @@ class TestStateBuilderGoldenRender:
                VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
             (_iso(now - timedelta(minutes=5)), "default", "0xREGRESSED0001",
              "SELECT * FROM sessions WHERE token = ?", "shop",
-             80, 48.0, 0.60, 0.9, 800, 80),
+             1130, 69.0, 0.60, 0.9, 800, 80),
         )
 
         # --- 7. Incident window (unresolved, within the last 24h).
@@ -341,3 +345,50 @@ class TestStateBuilderGoldenRender:
             "- digest=`0xREGRESSED0001` `SELECT * FROM sessions WHERE token = ?`: "
             "30d ago=0.0200s → today=0.6000s"
         ) in md
+
+
+class TestDdlChangesAreBounded:
+    """The state report listed every DDL change since the last stored
+    analysis. When that is long ago (or never), months of DDL went into the
+    prompt: 2,701 lines at 180 days, and the full new CREATE TABLE text of
+    each in to_dict() (about 2.5 MB through seeql_get_state_report)."""
+
+    def test_most_recent_ddl_listed_with_total_and_no_ddl_text(self, state_builder_db):
+        conn, _ = state_builder_db
+        now = datetime.now(timezone.utc)
+        big_ddl = "CREATE TABLE `t` (\n" + ",\n".join(f"  `c{i}` int" for i in range(200)) + "\n)"
+        conn.executemany(
+            "INSERT INTO ddl_changes (detected_at, server_id, table_schema, table_name, "
+            "change_type, new_ddl) VALUES (?, 'default', 'shop', ?, 'schema', ?)",
+            [(_iso(now - timedelta(hours=i)), f"table_{i}", big_ddl) for i in range(300)],
+        )
+        conn.commit()
+
+        with patch("alerting.anomaly.detect_anomalies", return_value=[]):
+            report = build_state_report(since=_iso(now - timedelta(days=30)), server_id="default")
+
+        ddl = report.changes["ddl_changes"]
+        assert len(ddl) == 50
+        assert report.changes["ddl_changes_total"] == 300
+        assert ddl[0]["table_name"] == "table_0"  # newest first
+        assert all("new_ddl" not in d for d in ddl)
+        assert "CREATE TABLE" not in str(report.to_dict())
+
+        md = report.to_markdown()
+        assert "### DDL Changes: 300 (showing the 50 most recent)" in md
+        assert md.count("change at ") == 50
+
+    def test_small_ddl_list_unchanged(self, state_builder_db):
+        conn, _ = state_builder_db
+        now = datetime.now(timezone.utc)
+        conn.execute(
+            "INSERT INTO ddl_changes (detected_at, server_id, table_schema, table_name, "
+            "change_type, new_ddl) VALUES (?, 'default', 'shop', 'orders', 'index', 'x')",
+            (_iso(now - timedelta(minutes=5)),),
+        )
+        conn.commit()
+        with patch("alerting.anomaly.detect_anomalies", return_value=[]):
+            report = build_state_report(since=_iso(now - timedelta(hours=1)), server_id="default")
+        assert report.changes["ddl_changes_total"] == 1
+        md = report.to_markdown()
+        assert "### DDL Changes: 1\n" in md

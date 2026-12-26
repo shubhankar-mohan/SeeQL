@@ -77,24 +77,29 @@ class MissingIndexCorrelation:
         return max(self.evidence, key=lambda e: (e.confidence, e.ratio))
 
     def to_markdown(self) -> str:
+        # Names and query text come from the monitored server and end up in
+        # the investigator prompt: one_line keeps a name holding a newline
+        # from starting a line of its own.
+        from agent.prompt_safety import one_line as _t
+
         if not self.evidence:
             return "_No missing-index signals correlated for this window._"
 
         lines = [
             "**Missing-index evidence** "
-            f"(window {self.window_start} → {self.window_end}, server `{self.server_id}`)",
+            f"(window {_t(self.window_start)} → {_t(self.window_end)}, server `{_t(self.server_id)}`)",
             "",
         ]
         for e in self.evidence:
             header = (
-                f"- `{e.digest}`"
-                + (f" on `{e.schema_name}.{e.table_name}`" if e.table_name else "")
+                f"- `{_t(e.digest)}`"
+                + (f" on `{_t(e.schema_name)}.{_t(e.table_name)}`" if e.table_name else "")
                 + f" — ratio {e.ratio:.0f}x"
                 + (f", confidence {e.confidence:.2f}" if e.confidence else "")
             )
             lines.append(header)
             if e.digest_text:
-                snippet = e.digest_text.strip().replace("\n", " ")
+                snippet = _t(e.digest_text.strip())
                 if len(snippet) > 140:
                     snippet = snippet[:140] + "…"
                 lines.append(f"    - Query: `{snippet}`")
@@ -103,28 +108,28 @@ class MissingIndexCorrelation:
                 f"full_scans={e.full_scans} no_index_used={e.no_index_used}"
             )
             if e.explain_summary:
-                lines.append(f"    - EXPLAIN: {e.explain_summary}")
+                lines.append(f"    - EXPLAIN: {_t(e.explain_summary)}")
             if e.dropped_index_hint:
                 lines.append(
-                    f"    - ⚠ Recently dropped index: `{e.dropped_index_hint}`"
+                    f"    - ⚠ Recently dropped index: `{_t(e.dropped_index_hint)}`"
                 )
             if e.recent_ddl:
-                types = ", ".join({d.get("change_type") or "?" for d in e.recent_ddl})
+                types = ", ".join({_t(d.get("change_type") or "?") for d in e.recent_ddl})
                 lines.append(f"    - Recent DDL ({types}) on this table")
             if e.unused_indexes:
-                names = ", ".join(u.get("index_name") or "?" for u in e.unused_indexes)
+                names = ", ".join(_t(u.get("index_name") or "?") for u in e.unused_indexes)
                 lines.append(f"    - Pre-existing unused indexes on table: {names}")
             if e.redundant_indexes:
                 names = ", ".join(
-                    r.get("redundant_index_name") or "?" for r in e.redundant_indexes
+                    _t(r.get("redundant_index_name") or "?") for r in e.redundant_indexes
                 )
                 lines.append(f"    - Redundant indexes on table: {names}")
             if e.recommended_index:
-                lines.append(f"    - Suggested: `{e.recommended_index}`")
+                lines.append(f"    - Suggested: `{_t(e.recommended_index)}`")
             if e.cleanup_ddl:
                 lines.append("    - Index cleanup (separate from the fix):")
                 for ddl in e.cleanup_ddl:
-                    lines.append(f"        - `{ddl}`")
+                    lines.append(f"        - `{_t(ddl)}`")
         return "\n".join(lines)
 
     def to_dict(self) -> dict:
@@ -291,7 +296,7 @@ def _discover_suspect_digests(
           -- write-side full scans are a primary lock-cascade cause this project
           -- targets, so they must remain eligible — not filtered out.
           AND CAST(rows_examined AS REAL) / MAX(rows_sent, 1) >= ?
-        GROUP BY digest
+        GROUP BY +digest
         ORDER BY MAX(CAST(rows_examined AS REAL) / MAX(rows_sent, 1)) DESC
         LIMIT ?
     """
@@ -311,7 +316,7 @@ def _fetch_latest_digest_stats(
                full_scans, no_index_used, avg_time_sec,
                snapshot_time
         FROM query_digest_snapshots
-        WHERE server_id = ?
+        WHERE +server_id = ?
           AND digest = ?
           AND snapshot_time BETWEEN ? AND ?
         ORDER BY snapshot_time DESC
@@ -328,7 +333,7 @@ def _fetch_latest_digest_stats(
                    full_scans, no_index_used, avg_time_sec,
                    snapshot_time
             FROM query_digest_snapshots
-            WHERE server_id = ? AND digest = ?
+            WHERE +server_id = ? AND digest = ?
             ORDER BY snapshot_time DESC
             LIMIT 1
             """,
@@ -342,7 +347,7 @@ def _fetch_latest_explain(conn, server_id: str, digest: str) -> dict | None:
         """
         SELECT captured_at, schema_name, explain_json
         FROM explain_captures
-        WHERE server_id = ? AND digest = ?
+        WHERE +server_id = ? AND digest = ?
         ORDER BY captured_at DESC
         LIMIT 1
         """,
@@ -527,20 +532,19 @@ def _identify_dropped_index(recent_ddl: list[dict]) -> str | None:
 def _fetch_unused_indexes(
     conn, server_id: str, schema_name: str | None, table_name: str
 ) -> list[dict]:
-    sql = """
+    # Latest snapshot only: each collection stores the full current list under
+    # one snapshot_time. Reading older ones walked every snapshot ever taken
+    # whenever the table had no unused index.
+    schema_filter = "AND object_schema = ?" if schema_name else ""
+    sql = f"""
         SELECT index_name, snapshot_time
         FROM unused_index_snapshots
-        WHERE server_id = ? AND table_name = ?
-        ORDER BY snapshot_time DESC
+        WHERE server_id = ? {schema_filter} AND table_name = ?
+          AND snapshot_time = (SELECT MAX(snapshot_time) FROM unused_index_snapshots
+                               WHERE server_id = ?)
         LIMIT 10
     """
-    params = [server_id, table_name]
-    if schema_name:
-        sql = sql.replace(
-            "WHERE server_id = ?",
-            "WHERE server_id = ? AND object_schema = ?",
-        )
-        params = [server_id, schema_name, table_name]
+    params = [server_id, *([schema_name] if schema_name else []), table_name, server_id]
     rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 
@@ -548,21 +552,18 @@ def _fetch_unused_indexes(
 def _fetch_redundant_indexes(
     conn, server_id: str, schema_name: str | None, table_name: str
 ) -> list[dict]:
-    sql = """
+    # Latest snapshot only, as in _fetch_unused_indexes.
+    schema_filter = "AND table_schema = ?" if schema_name else ""
+    sql = f"""
         SELECT redundant_index_name, redundant_index_columns,
                dominant_index_name, sql_drop_index, snapshot_time
         FROM redundant_index_snapshots
-        WHERE server_id = ? AND table_name = ?
-        ORDER BY snapshot_time DESC
+        WHERE server_id = ? {schema_filter} AND table_name = ?
+          AND snapshot_time = (SELECT MAX(snapshot_time) FROM redundant_index_snapshots
+                               WHERE server_id = ?)
         LIMIT 10
     """
-    params = [server_id, table_name]
-    if schema_name:
-        sql = sql.replace(
-            "WHERE server_id = ?",
-            "WHERE server_id = ? AND table_schema = ?",
-        )
-        params = [server_id, schema_name, table_name]
+    params = [server_id, *([schema_name] if schema_name else []), table_name, server_id]
     rows = conn.execute(sql, params).fetchall()
     return [dict(r) for r in rows]
 

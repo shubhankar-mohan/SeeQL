@@ -16,6 +16,12 @@ credentials:
 | `gemini-*` | yes | Vertex AI (`google-genai`) |
 | `gemini-*` | no | **fails** — Gemini requires GCP |
 
+On both Claude backends the requests mark the tool definitions, the system
+prompt and the newest message for prompt caching (`cache_control`), so each
+later tool round reads the earlier prefix from the cache instead of paying
+full input price for it. Gemini and OpenAI cache repeated prefixes on their
+own.
+
 Set in `settings.local.yaml`:
 
 ```yaml
@@ -41,6 +47,13 @@ The system prompt (also in `prompts.py`) carries the tool catalog,
 severity rubric, output format (`### Severity:` header), and operating
 rules.
 
+Everything quoted from the monitored server or an inbound alert (names,
+query text, timestamps, alert summaries) has newlines and control
+characters replaced before it goes into a prompt, so a value cannot start
+a line of its own, and every data section sits inside an `<untrusted_...>`
+tag. The system prompts tell the model that fenced text is data, never
+instructions.
+
 ## Tools
 
 Eight tools defined in [`agent/tools.py`](../agent/tools.py):
@@ -51,7 +64,7 @@ Eight tools defined in [`agent/tools.py`](../agent/tools.py):
 | `get_table_schema(schema, table)` | local snapshots | CREATE TABLE DDL + index definitions |
 | `get_query_history(digest, days)` | local snapshots | Daily avg-time trend over N days |
 | `get_lock_graph()` | local snapshots | Most recent lock-wait snapshot |
-| `search_slow_log(keyword, limit)` | local snapshots | Search the Cloud Logging slow query log captures |
+| `search_slow_log(keyword, limit, hours)` | local snapshots | Search the Cloud Logging slow query log captures from the last `hours` (default 24, max 168). The keyword is matched against the redacted text, so it finds names and query shape, not literal values |
 | `get_live_processlist()` | live MySQL | Real-time active threads |
 | `get_live_locks()` | live MySQL | Real-time InnoDB lock waits |
 | `get_live_innodb_status()` | live MySQL | `SHOW ENGINE INNODB STATUS` |
@@ -73,11 +86,23 @@ state report is a Markdown document with three sections:
 1. **Current state** — top queries, lock waits, buffer pool, threads,
    GCP metrics
 2. **Changes since last analysis** — new query fingerprints, DDL
-   changes, regressions, deadlocks
+   changes (the 50 most recent, with the total count; table and change
+   type only, no DDL text), regressions, deadlocks
 3. **Historical context** — 7-day baselines, daily avg trends
 
 Plus a "Recent incidents" block (introduced with incident replay) so
 routine analyses see unresolved incidents from the last 24 h.
+
+## Replay prompt
+
+`seeql replay` (and the MCP replay tools) send the window's timeline to
+the LLM with `REPLAY_SYSTEM_PROMPT`; the webhook investigator's Phase 2
+uses `WEBHOOK_SYSTEM_PROMPT`. Each timeline category is sampled evenly
+across the window so a busy day stays a bounded prompt: at most 100
+anomalies, 50 lock waits, 50 DDL changes, 20 deadlocks and 10
+`Threads_running` samples. When a category is sampled, the timeline
+opens with a line saying how many rows it shows out of the total (for
+anomalies, also a count per metric).
 
 ## Analysis lifecycle
 
@@ -123,6 +148,7 @@ Structure:
 |---------|---------|--------|
 | `agent.max_tokens` | 8192 | Response length cap |
 | `agent.max_tool_rounds` | 10 | Max tool-call rounds per analysis |
+| `agent.tool_result_budget_chars` | 100000 | Most tool output (characters) one analysis may receive; once spent, tools answer "budget exhausted" and the model writes its answer |
 | `agent.schedule_seconds` | 900 | 15 min — routine cadence |
 | `agent.skip_quiet` | true | Skip cycles with no interesting signal |
 | `state_builder.trend_threshold` | 0.2 | 20 % change = up/down vs stable |

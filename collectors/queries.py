@@ -193,14 +193,12 @@ WHERE TABLE_SCHEMA NOT IN ({excluded_schemas})
   AND TABLE_TYPE = 'BASE TABLE'
 """
 # ^ P1b-7 large-schema guardrail: a cheap, non-aggregating enumeration (just
-# the table catalog — no per-column/per-index GROUP_CONCAT) used ONLY to
-# decide, in Python, which tables SCHEMA_FINGERPRINT / INDEX_FINGERPRINT /
-# TABLE_SIZES below should be restricted to via {table_filter} on schemas
-# with more tables than slow_loop.max_tables_per_cycle. Deliberately left
-# unbounded/unordered here (no LIMIT, no ORDER BY) — the row count is what
-# lets the caller compute how many tables were deferred, and the actual
-# UPDATE_TIME DESC / NULLS LAST ordering + capping happens collector-side
-# (collectors/slow_loop.py), where it's trivial to unit test in isolation.
+# the table catalog — no per-column/per-index GROUP_CONCAT) used to decide,
+# in Python, which tables SCHEMA_FINGERPRINT / INDEX_FINGERPRINT /
+# TABLE_SIZES / UNUSED_INDEXES below should be restricted to via
+# {table_filter} on schemas with more tables than
+# slow_loop.max_tables_per_cycle (a round-robin slice, see
+# collectors/rotation.py), and which tables no longer exist.
 
 TABLE_SIZES = """
 SELECT
@@ -260,7 +258,14 @@ SELECT
     index_name
 FROM sys.schema_unused_indexes
 WHERE object_schema NOT IN ({excluded_schemas})
+{table_filter}
 """
+# ^ {table_filter}: empty, or `AND (object_schema, object_name) IN (...)` for
+# the tables of this cycle's rotation on schemas over
+# slow_loop.max_tables_per_cycle. MySQL merges the view, so the filter
+# reaches information_schema.STATISTICS and the cost follows the slice.
+# sys.schema_redundant_indexes is built on a materialized view; a filter does
+# not make it cheaper, so it has none.
 
 REDUNDANT_INDEXES = """
 SELECT

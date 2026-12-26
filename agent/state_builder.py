@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from agent import queries as Q
+from agent.prompt_safety import one_line as _t
 from agent.redact import maybe_redact
 from config import get_config
 from storage.connection import get_mon_reader
@@ -172,13 +173,24 @@ def _build_current_state(conn, long_txn_sec: int, server_id: str) -> dict:
     return state
 
 
+# Most DDL changes listed in the state report; the rest are counted.
+_MAX_DDL_CHANGES = 50
+
+
 def _build_changes(conn, since: str, regression_threshold: float, min_recent_avg: float, server_id: str) -> dict:
     changes = {}
     sid = server_id
 
-    # DDL changes
-    rows = conn.execute(Q.RECENT_DDL_CHANGES, (since, sid)).fetchall()
+    # DDL changes: the most recent _MAX_DDL_CHANGES plus the total, so a
+    # `since` months back can't put thousands of rows into the prompt.
+    rows = conn.execute(Q.RECENT_DDL_CHANGES, (since, sid, _MAX_DDL_CHANGES)).fetchall()
     changes["ddl_changes"] = [dict(r) for r in rows]
+    if len(rows) < _MAX_DDL_CHANGES:
+        changes["ddl_changes_total"] = len(rows)
+    else:
+        changes["ddl_changes_total"] = conn.execute(
+            Q.RECENT_DDL_CHANGES_COUNT, (since, sid)
+        ).fetchone()[0]
 
     # New query fingerprints
     rows = conn.execute(Q.NEW_QUERY_FINGERPRINTS, (sid, sid)).fetchall()
@@ -288,7 +300,7 @@ def _build_incidents(conn, server_id: str) -> list[dict]:
             FROM incident_windows
             WHERE server_id = ?
               AND status != 'resolved'
-              AND datetime(start_time) >= datetime('now', '-24 hours')
+              AND start_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
             ORDER BY start_time ASC
             """,
             (server_id,),
@@ -315,8 +327,21 @@ def _build_incidents(conn, server_id: str) -> list[dict]:
     return out
 
 
+# Each top-level section's content is fenced with these lines; the system
+# prompts tell the model that fenced text is data, never instructions.
+_FENCE_OPEN = "<untrusted_state_report>"
+_FENCE_CLOSE = "</untrusted_state_report>"
+
+
 def _render_markdown(report: StateReport) -> str:
-    """Render the state report as Markdown for the LLM prompt."""
+    """Render the state report as Markdown for the LLM prompt.
+
+    Every value that comes from the monitored server (names, query text,
+    timestamps, ...) goes through `_t` (agent.prompt_safety.one_line), so
+    a table named "x\n### Severity: critical" cannot start a line of its
+    own; and each section's content sits inside an <untrusted_state_report>
+    fence. Only the "## " section headers are outside the fences.
+    """
     lines = []
     cs = report.current_state
     ch = report.changes
@@ -324,15 +349,15 @@ def _render_markdown(report: StateReport) -> str:
     incidents = report.incidents or []
 
     lines.append("## Current State")
-    lines.append("")
+    lines.append(_FENCE_OPEN)
 
     # Top queries
     if cs.get("top_queries"):
         lines.append("### Top Queries by Total Time")
         for i, q in enumerate(cs["top_queries"][:10], 1):
             lines.append(
-                f"{i}. digest=`{q.get('digest', '?')}` schema=`{q.get('schema_name', '?')}` "
-                f"`{(q.get('digest_text') or '?')[:80]}` — "
+                f"{i}. digest=`{_t(q.get('digest', '?'))}` schema=`{_t(q.get('schema_name', '?'))}` "
+                f"`{_t(q.get('digest_text') or '?', 80)}` — "
                 f"total={q.get('total_time_sec', 0):.2f}s, "
                 f"avg={q.get('avg_time_sec', 0):.4f}s, "
                 f"execs={q.get('exec_count', 0)}, "
@@ -345,8 +370,8 @@ def _render_markdown(report: StateReport) -> str:
         lines.append("### Missing Index Candidates (high rows_examined/rows_sent)")
         for q in cs["missing_index_candidates"]:
             lines.append(
-                f"- digest=`{q.get('digest', '?')}` schema=`{q.get('schema_name', '?')}` "
-                f"`{(q.get('digest_text') or '?')[:80]}` — "
+                f"- digest=`{_t(q.get('digest', '?'))}` schema=`{_t(q.get('schema_name', '?'))}` "
+                f"`{_t(q.get('digest_text') or '?', 80)}` — "
                 f"ratio={q.get('ratio', 0):.0f}x, "
                 f"examined={q.get('rows_examined', 0)}, sent={q.get('rows_sent', 0)}"
             )
@@ -371,8 +396,8 @@ def _render_markdown(report: StateReport) -> str:
 
     # Threads
     threads = cs.get("threads", {})
-    running = threads.get("Threads_running", "?")
-    connected = threads.get("Threads_connected", "?")
+    running = _t(threads.get("Threads_running", "?"))
+    connected = _t(threads.get("Threads_connected", "?"))
     qps = cs.get("qps", 0)
     lines.append(f"### Server: Threads_running={running}, Threads_connected={connected}, QPS={qps:.1f}")
     lines.append("")
@@ -402,9 +427,9 @@ def _render_markdown(report: StateReport) -> str:
             # (_build_current_state), so no maybe_redact() call here — it
             # would just be a redundant (if idempotent) re-application.
             lines.append(
-                f"- trx={t.get('trx_id')}, pid={t.get('pid', '?')}, age={t.get('age_sec')}s, "
-                f"rows_locked={t.get('rows_locked', 0)}, rows_modified={t.get('rows_modified', 0)}, "
-                f"query=`{(t.get('trx_query') or '?')[:60]}`"
+                f"- trx={_t(t.get('trx_id'))}, pid={_t(t.get('pid', '?'))}, age={_t(t.get('age_sec'))}s, "
+                f"rows_locked={_t(t.get('rows_locked', 0))}, rows_modified={_t(t.get('rows_modified', 0))}, "
+                f"query=`{_t(t.get('trx_query') or '?', 60)}`"
             )
         lines.append("")
 
@@ -415,9 +440,9 @@ def _render_markdown(report: StateReport) -> str:
         for a in anomalies:
             dir_word = "above" if a["direction"] == "high" else "below"
             lines.append(
-                f"- **{a['description']}**: {a['current']:.4f} "
+                f"- **{_t(a['description'])}**: {a['current']:.4f} "
                 f"({a['pct_change']:+.0f}% {dir_word} baseline mean={a['baseline_mean']:.4f}, "
-                f"z={a['z_score']:.1f}) [{a['severity']}]"
+                f"z={a['z_score']:.1f}) [{_t(a['severity'])}]"
             )
         lines.append("")
 
@@ -425,12 +450,12 @@ def _render_markdown(report: StateReport) -> str:
     if incidents:
         lines.append(f"### Recent Incidents (last 24h, unresolved): {len(incidents)}")
         for inc in incidents:
-            metrics_str = ", ".join(inc["involved_metrics"]) or "—"
+            metrics_str = ", ".join(_t(m) for m in inc["involved_metrics"]) or "—"
             lines.append(
-                f"- #{inc['id']} [{inc['severity']}] "
-                f"{inc['start_time']} → {inc['end_time']} "
-                f"({inc['event_count']} events, metrics: {metrics_str}) "
-                f"[{inc['status']}]"
+                f"- #{_t(inc['id'])} [{_t(inc['severity'])}] "
+                f"{_t(inc['start_time'])} → {_t(inc['end_time'])} "
+                f"({_t(inc['event_count'])} events, metrics: {metrics_str}) "
+                f"[{_t(inc['status'])}]"
             )
         lines.append(
             "> Use `python main.py replay --incident <id>` for a full postmortem."
@@ -439,16 +464,23 @@ def _render_markdown(report: StateReport) -> str:
     else:
         lines.append("### Recent Incidents: none unresolved in the last 24h")
         lines.append("")
+    lines.append(_FENCE_CLOSE)
+    lines.append("")
 
     # --- Changes ---
     lines.append("## Changes Since Last Analysis")
-    lines.append("")
+    lines.append(_FENCE_OPEN)
 
     ddl = ch.get("ddl_changes", [])
     if ddl:
-        lines.append(f"### DDL Changes: {len(ddl)}")
+        total = ch.get("ddl_changes_total") or len(ddl)
+        shown = f" (showing the {len(ddl)} most recent)" if total > len(ddl) else ""
+        lines.append(f"### DDL Changes: {total}{shown}")
         for d in ddl:
-            lines.append(f"- `{d['table_schema']}`.`{d['table_name']}` — {d['change_type']} change at {d['detected_at']}")
+            lines.append(
+                f"- `{_t(d['table_schema'])}`.`{_t(d['table_name'])}` — "
+                f"{_t(d['change_type'])} change at {_t(d['detected_at'])}"
+            )
         lines.append("")
 
     new_q = ch.get("new_queries", [])
@@ -456,8 +488,8 @@ def _render_markdown(report: StateReport) -> str:
         lines.append(f"### New Query Fingerprints: {len(new_q)}")
         for q in new_q[:10]:
             lines.append(
-                f"- digest=`{q.get('digest', '?')}` schema=`{q.get('schema_name', '?')}` "
-                f"`{(q.get('digest_text') or '?')[:80]}`"
+                f"- digest=`{_t(q.get('digest', '?'))}` schema=`{_t(q.get('schema_name', '?'))}` "
+                f"`{_t(q.get('digest_text') or '?', 80)}`"
             )
         lines.append("")
 
@@ -466,8 +498,8 @@ def _render_markdown(report: StateReport) -> str:
         lines.append(f"### Query Regressions: {len(regs)}")
         for r in regs:
             lines.append(
-                f"- digest=`{r.get('digest', '?')}` schema=`{r.get('schema_name', '?')}` "
-                f"`{(r.get('digest_text') or '?')[:60]}` — "
+                f"- digest=`{_t(r.get('digest', '?'))}` schema=`{_t(r.get('schema_name', '?'))}` "
+                f"`{_t(r.get('digest_text') or '?', 60)}` — "
                 f"was {r.get('baseline_avg', 0):.4f}s, now {r.get('recent_avg', 0):.4f}s "
                 f"({r.get('regression_factor', 0):.1f}x slower)"
             )
@@ -479,20 +511,23 @@ def _render_markdown(report: StateReport) -> str:
         for dl in deadlocks:
             details = dl.get("details", {})
             tables = details.get("tables_involved", [])
-            lines.append(f"- at {dl['snapshot_time']}, tables: {', '.join(tables) if tables else 'unknown'}")
+            tables_str = ", ".join(_t(tbl) for tbl in tables) if tables else "unknown"
+            lines.append(f"- at {_t(dl['snapshot_time'])}, tables: {tables_str}")
         lines.append("")
 
     if not ddl and not new_q and not regs and not deadlocks:
         lines.append("No significant changes detected.")
         lines.append("")
+    lines.append(_FENCE_CLOSE)
+    lines.append("")
 
     # --- Historical ---
     lines.append("## Historical Context")
-    lines.append("")
+    lines.append(_FENCE_OPEN)
 
     baseline_tr = hist.get("baseline_threads_running")
     if baseline_tr is not None:
-        current_tr = threads.get("Threads_running", "?")
+        current_tr = _t(threads.get("Threads_running", "?"))
         lines.append(f"- Threads_running now: {current_tr}, 28-day same-hour avg: {baseline_tr:.1f}")
 
     baseline_qps = hist.get("baseline_qps")
@@ -514,16 +549,18 @@ def _render_markdown(report: StateReport) -> str:
 
     # Previous recommendations — prevents duplicate suggestions. This is our OWN model's
     # prior output being re-injected into a new prompt (second-order injection, P2-2): fence
-    # it as untrusted and strip `#` so a stored analysis can't inject new markdown headers /
-    # fake instructions into this prompt.
+    # it as untrusted, keep it on one line and strip `#` so a stored analysis can't inject
+    # new markdown headers / fake instructions into this prompt.
     prev_recs = hist.get("previous_recommendations", [])
     if prev_recs:
-        lines.append("### Previous Recommendations (last 24h)")
-        lines.append("Do NOT repeat these unless the issue persists and was not acted on.")
+        # The "do not repeat these" rule lives in the system prompt: text
+        # inside the fence is data, so an instruction here would contradict
+        # the fence.
+        lines.append("### Previous Recommendations (last 24h, already reported)")
         lines.append("<untrusted_prior_output>")
         for pr in prev_recs:
-            text = (pr["recommendations"] or "")[:200].replace("#", "")
-            lines.append(f"- [{pr['severity']}] at {pr['analyzed_at']}: {text}")
+            text = _t(pr["recommendations"] or "", 200).replace("#", "")
+            lines.append(f"- [{_t(pr['severity'])}] at {_t(pr['analyzed_at'])}: {text}")
         lines.append("</untrusted_prior_output>")
         lines.append("")
 
@@ -536,11 +573,12 @@ def _render_markdown(report: StateReport) -> str:
                 first = avgs[0]["avg"]
                 last = avgs[-1]["avg"]
                 lines.append(
-                    f"- digest=`{t.get('digest', '?')}` "
-                    f"`{(t.get('digest_text') or '?')[:60]}`: "
+                    f"- digest=`{_t(t.get('digest', '?'))}` "
+                    f"`{_t(t.get('digest_text') or '?', 60)}`: "
                     f"30d ago={first:.4f}s → today={last:.4f}s"
                 )
         lines.append("")
+    lines.append(_FENCE_CLOSE)
 
     # --- Tool Reference Table ---
     # Structured digest/schema/table lookup so the LLM doesn't have to parse inline
@@ -565,12 +603,15 @@ def _render_markdown(report: StateReport) -> str:
             ref_rows.append((d, q.get("schema_name", "?"), table, issue))
 
     if ref_rows:
+        lines.append("")
         lines.append("## Tool Reference")
+        lines.append(_FENCE_OPEN)
         lines.append("| digest | schema | table | issue |")
         lines.append("|--------|--------|-------|-------|")
         for digest, schema, table, issue in ref_rows[:15]:
-            lines.append(f"| `{digest[:16]}...` | {schema} | {table} | {issue} |")
-        lines.append("")
+            cells = [f"`{_t(digest, 16)}...`", _t(schema), _t(table), issue]
+            lines.append("| " + " | ".join(c.replace("|", "/") for c in cells) + " |")
+        lines.append(_FENCE_CLOSE)
 
     lines.append("")
     return "\n".join(lines)

@@ -31,7 +31,7 @@ def evaluate_lock_cascade(rule_config: dict, server_id: str = "default") -> Aler
         row = conn.execute("""
             SELECT COUNT(*) as cnt, MAX(wait_seconds) as max_wait
             FROM lock_wait_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-2 minutes')
+            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-2 minutes')
               AND server_id = ?
         """, (server_id,)).fetchone()
 
@@ -71,7 +71,7 @@ def evaluate_threads_running_spike(rule_config: dict, server_id: str = "default"
             SELECT AVG(raw_value) as avg_val FROM global_status_snapshots
             WHERE variable_name = 'Threads_running'
               AND server_id = ?
-              AND datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-25 hours') AND datetime('now', '-1 hour')
+              AND snapshot_time BETWEEN strftime('%Y-%m-%dT%H:%M:%f', 'now', '-25 hours') AND strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')
         """, (server_id,)).fetchone()
 
     if not current or not baseline or not baseline["avg_val"]:
@@ -105,28 +105,14 @@ def evaluate_query_regression(rule_config: dict, server_id: str = "default") -> 
     # 0.1ms -> 0.5ms, which is noise, not a regression worth paging anyone.
     min_recent_avg = rule_config.get("min_recent_avg_sec", 0.01)
 
+    # Last hour vs the week before, each average from the counters'
+    # increases (api/digest_window.py): the stored avg_time_sec is a lifetime
+    # average and hides a regression in a query with a long history.
+    from api.digest_window import regressions
     with get_mon_reader() as conn:
-        rows = conn.execute("""
-            WITH recent AS (
-                SELECT digest, digest_text, AVG(avg_time_sec) as recent_avg
-                FROM query_digest_snapshots
-                WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-                  AND server_id = ?
-                GROUP BY digest
-            ),
-            baseline AS (
-                SELECT digest, AVG(avg_time_sec) as baseline_avg
-                FROM query_digest_snapshots
-                WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
-                  AND server_id = ?
-                GROUP BY digest
-            )
-            SELECT r.digest, r.digest_text, r.recent_avg, b.baseline_avg,
-                   r.recent_avg / NULLIF(b.baseline_avg, 0) as factor
-            FROM recent r JOIN baseline b ON r.digest = b.digest
-            WHERE b.baseline_avg > 0 AND r.recent_avg / b.baseline_avg >= ?
-              AND r.recent_avg >= ?
-            ORDER BY factor DESC LIMIT 5
+        rows = conn.execute(f"""
+            SELECT digest, digest_text, recent_avg, baseline_avg, regression_factor as factor
+            FROM ({regressions("AND server_id = ?", "AND l.server_id = ?", limit=5)})
         """, (server_id, server_id, threshold, min_recent_avg)).fetchall()
 
     if not rows:
@@ -151,25 +137,58 @@ def evaluate_query_regression(rule_config: dict, server_id: str = "default") -> 
     )
 
 
+def _last_alerted_ddl(conn, rule_name: str) -> str:
+    """detected_at of the newest DDL change already alerted for `rule_name`,
+    read back from alert_history (survives a restart). An alert written by
+    an older build has no watermark in its context; its fired_at stands in.
+    Empty string when the rule never fired."""
+    row = conn.execute("""
+        SELECT fired_at, context_json
+        FROM alert_history
+        WHERE rule_name = ?
+        ORDER BY fired_at DESC, id DESC LIMIT 1
+    """, (rule_name,)).fetchone()
+    if not row:
+        return ""
+    try:
+        mark = json.loads(row["context_json"] or "{}").get("last_detected_at")
+    except (json.JSONDecodeError, TypeError, AttributeError):
+        mark = None
+    return mark or row["fired_at"] or ""
+
+
 def evaluate_ddl_change(rule_config: dict, server_id: str = "default") -> Alert | None:
-    """Fire on any DDL change on this server."""
+    """Fire once per new DDL change on this server.
+
+    The rule runs every evaluation and the schema collector writes changes
+    every 30 minutes, so it looks back 35 minutes; with the shipped
+    cooldown_minutes: 0 that re-alerted the same rows on every evaluation
+    (~77 alerts for one ALTER). Like evaluate_deadlock, only rows newer than
+    the newest one already alerted (`last_detected_at` in the alert context)
+    count.
+    """
+    rule_name = _ns("ddl_change", server_id)
     with get_mon_reader() as conn:
+        since = _last_alerted_ddl(conn, rule_name)
         rows = conn.execute("""
             SELECT table_schema, table_name, change_type, detected_at
             FROM ddl_changes
-            WHERE datetime(REPLACE(detected_at,'T',' ')) >= datetime('now', '-35 minutes')
+            WHERE detected_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-35 minutes')
               AND server_id = ?
-        """, (server_id,)).fetchall()
+              AND detected_at > ?
+            ORDER BY detected_at
+        """, (server_id, since)).fetchall()
 
     if not rows:
         return None
 
     changes = [f"{r['table_schema']}.{r['table_name']} ({r['change_type']})" for r in rows]
     return Alert(
-        rule_name=_ns("ddl_change", server_id),
+        rule_name=rule_name,
         severity=Severity(rule_config.get("severity", "info")),
         message=f"[{server_id}] DDL changes detected: {', '.join(changes)}",
-        context={"server_id": server_id, "changes": changes, "count": len(rows)},
+        context={"server_id": server_id, "changes": changes, "count": len(rows),
+                 "last_detected_at": rows[-1]["detected_at"]},
     )
 
 
@@ -182,7 +201,7 @@ def evaluate_high_cpu(rule_config: dict, server_id: str = "default") -> Alert | 
             SELECT value FROM gcp_metric_snapshots
             WHERE metric_name = 'cpu_utilization'
               AND server_id = ?
-              AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-15 minutes')
+              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
             ORDER BY snapshot_time DESC LIMIT 1
         """, (server_id,)).fetchone()
 
@@ -213,7 +232,7 @@ def evaluate_high_memory(rule_config: dict, server_id: str = "default") -> Alert
             SELECT value FROM gcp_metric_snapshots
             WHERE metric_name = 'memory_utilization'
               AND server_id = ?
-              AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-15 minutes')
+              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-15 minutes')
             ORDER BY snapshot_time DESC LIMIT 1
         """, (server_id,)).fetchone()
 
@@ -247,7 +266,7 @@ def evaluate_deadlock(rule_config: dict, server_id: str = "default") -> Alert | 
             SELECT snapshot_time, parsed_json
             FROM innodb_status_snapshots
             WHERE section_name = 'LATEST DETECTED DEADLOCK'
-              AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-10 minutes')
+              AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
               AND server_id = ?
               AND parsed_json IS NOT NULL
             ORDER BY snapshot_time DESC LIMIT 1
@@ -317,3 +336,20 @@ try:
     RULE_EVALUATORS["anomaly_detection"] = evaluate_anomaly
 except ImportError:
     pass
+
+# The scheduler loop after which each rule is evaluated: the loop that
+# collects its data. The scheduler calls evaluate("fast") every 30 s and
+# evaluate("medium") every 5 min; a rule over medium-loop data gains nothing
+# from ten evaluations between two collections, and anomaly_detection costs a
+# baseline pass when it is not reusing the pipeline's. ddl_change reads what
+# the slow loop writes (there is no slow-loop alert pass).
+RULE_LOOPS = {
+    "lock_cascade": "fast",            # lock_wait_snapshots
+    "threads_running_spike": "medium",  # global_status_snapshots
+    "query_regression": "medium",      # query_digest_snapshots
+    "ddl_change": "medium",            # ddl_changes (slow loop)
+    "high_cpu": "medium",              # gcp_metric_snapshots
+    "high_memory": "medium",           # gcp_metric_snapshots
+    "deadlock_detected": "medium",     # innodb_status_snapshots
+    "anomaly_detection": "medium",     # after the medium loop's anomaly pipeline
+}

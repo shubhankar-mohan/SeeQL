@@ -64,7 +64,7 @@ def create_server(
     # Resources + prompts (MCP-5)
     from mcp_server import resources as _resources
     from mcp_server import prompts as _prompts
-    _resources.register(mcp)
+    _resources.register(mcp, safety)
     _prompts.register(mcp)
 
     return mcp
@@ -91,6 +91,11 @@ def run_http(
     where <token> must match `auth_token`) or `"none"` (no auth — a loud
     warning is logged if `host` isn't a loopback).
 
+    An unresolved `${VAR}` placeholder, an empty string or a non-string
+    `auth_token` counts as unset. With bearer auth and no real token the
+    server refuses to start unless `host` is loopback, where it starts
+    without auth and logs a warning.
+
     When called without explicit kwargs, values are read from the `mcp.http`
     config section.
     """
@@ -112,7 +117,7 @@ def run_http(
     mcp.host = host
     mcp.port = port
 
-    app = _wrap_with_auth(mcp.streamable_http_app(), auth, auth_token)
+    app = _wrap_with_auth(mcp.streamable_http_app(), auth, auth_token, host=host)
     logger.info(f"Starting SeeQL MCP server (http) on {host}:{port} auth={auth}")
     _serve_starlette(app, host, port)
 
@@ -136,17 +141,45 @@ def _warn_if_insecure_binding(host: str, auth: str) -> None:
     )
 
 
-def _wrap_with_auth(app, auth: str, token: str | None):
-    """Starlette middleware — verifies bearer token on every MCP request."""
+def _resolve_token(token) -> str | None:
+    """The configured token, or None when it is not really set.
+
+    Same rule as api.auth.resolve_auth_token (not imported: the API extra
+    may not be installed with the MCP one): the config loader keeps an
+    unresolved `${SEEQL_MCP_TOKEN}` as that literal string, so a value
+    starting with `${` is unset, and so is an empty or non-string value.
+    """
+    if not isinstance(token, str) or token.startswith("${"):
+        return None
+    return token or None
+
+
+def _wrap_with_auth(app, auth: str, token: str | None, host: str | None = None):
+    """Starlette middleware — verifies bearer token on every MCP request.
+
+    With bearer auth and no real token (see `_resolve_token`), refuse to
+    start unless `host` is loopback; there, serve without auth and warn. An
+    unknown `host` counts as non-loopback.
+    """
     if auth == "none":
         return app
     if auth != "bearer":
         raise ValueError(f"unsupported mcp.http.auth: {auth!r} (use 'bearer' or 'none')")
+    token = _resolve_token(token)
     if not token:
+        if host is not None and _is_loopback(host):
+            logger.warning(
+                f"MCP HTTP on {host}: mcp.http.auth=bearer but no auth token is "
+                "set (SEEQL_MCP_TOKEN unset), so requests are NOT authenticated. "
+                "Only local processes can reach this bind; set SEEQL_MCP_TOKEN "
+                "to require a token."
+            )
+            return app
         raise ValueError(
-            "mcp.http.auth=bearer requires a non-empty auth_token. "
-            "Set SEEQL_MCP_TOKEN in the environment or mcp.http.auth_token "
-            "in settings.yaml."
+            "mcp.http.auth=bearer requires a non-empty auth_token to serve on "
+            f"a non-loopback address ({host or 'unknown host'}). Set "
+            "SEEQL_MCP_TOKEN in the environment or mcp.http.auth_token in "
+            "settings.yaml, or bind to 127.0.0.1."
         )
 
     from starlette.middleware.base import BaseHTTPMiddleware

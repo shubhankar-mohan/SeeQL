@@ -4,6 +4,26 @@ SeeQL serves a FastAPI app at `http://<host>:8080/` — dashboard at `/`,
 Prometheus metrics at `/metrics`, programmatic endpoints under
 `/api/v1/*`. All responses are JSON unless stated otherwise.
 
+## Authentication
+
+With no `api.auth_token` (the default) the API is open; keep it on a
+private network or loopback. Either way, a `POST`/`PUT`/`PATCH`/`DELETE`
+from a browser page on another site is refused (`403`): when the request
+carries `Origin` (else `Referer`), its host must be this server's (the
+`Host` header, a proxy's `X-Forwarded-Host`, or one of
+`api.trusted_origins`). Clients that send neither header — curl, scripts,
+scrapers — are unaffected.
+
+With a token set, every state-changing request needs
+`Authorization: Bearer <token>`; with `api.protect_reads: true` every read
+does too — dashboard pages, partials, `/data/*`, `/api/v1/*`, `/docs`.
+`/health`, `/metrics`, `/static/*` and `/webhooks/*` (HMAC-signed) stay
+open. A browser signs in once at `/login` (a form, or
+`/login?token=<token>&next=/dashboard`), which sets an HttpOnly,
+SameSite=Strict session cookie accepted like the header for 7 days;
+changing the token signs every browser out. Unauthenticated page loads are
+redirected to `/login`; other requests get `401`.
+
 ## Health & ops
 
 | Method | Path | Description |
@@ -61,8 +81,9 @@ Response:
 | `GET` | `/data/schema-changes` | DDL change history |
 | `GET` | `/data/global-status` | Latest global status deltas |
 | `GET` | `/api/v1/queries/top` | Top queries by total time |
-| `GET` | `/api/v1/queries/regressions` | Queries with recent regression factor > threshold |
-| `GET` | `/api/v1/locks/history` | Lock waits over a time window |
+| `GET` | `/api/v1/queries/regressions` | Queries whose last-hour average time is `threshold` (default 3) times the 7-day baseline's |
+| `GET` | `/api/v1/queries/{digest}/trend` | Per snapshot: executions, time and rows since the previous snapshot, and their average time |
+| `GET` | `/api/v1/locks/history` | Lock waits over a time window, per `bucket=1m\|5m\|1h` (default `5m`) |
 | `GET` | `/api/v1/schema/table-sizes` | Table sizes + row counts |
 | `GET` | `/api/v1/schemas` | Distinct schemas + tables observed in digests / table-IO |
 | `GET` | `/api/v1/metrics/threads` | `Threads_running` / `Threads_connected` time series |
@@ -70,10 +91,24 @@ Response:
 Most query endpoints accept:
 
 - `range=1h|24h|7d|30d` — preset window
-- `from=<ISO>&to=<ISO>` — custom window
+- `from=<ISO>&to=<ISO>` — custom window, UTC unless an offset is given;
+  at most 30 days (a longer one keeps `to` and starts 30 days before it);
+  a bound that isn't ISO8601 is a `422`
 - `server=<id>` — multi-server deployments
 - `schema=<name>&table=<name>` — filter (approximate for lock queries)
 - `limit=<n>` — row cap
+
+`/api/v1/queries/top` and `/dashboard/queries` keep the result for a
+window of 7 days or more for 60 seconds (per parameter set and server), so
+repeated views of a long window do not re-read every snapshot in it. The
+regression check (a 7-day read) behind `/api/v1/queries/regressions`, the
+Queries page flags and the To-Do list is kept the same way.
+
+The `/api/v1/metrics/*` series return about 500 points each, whatever the
+window: a window with more snapshots is cut into 500 equal time buckets.
+QPS is the bucket's average, thread counts its peak, and cumulative
+counters (InnoDB metrics, the buffer pool hit ratio) and page counts its
+last snapshot; each point is labelled with the bucket's last snapshot time.
 
 ## Anomalies, incidents, alerts
 
@@ -108,11 +143,20 @@ Webhook-triggered root-cause investigations (see `webhooks:` and
 `investigator:` in `settings.yaml`). An inbound alert creates an
 `investigations` row and runs a 3-phase pipeline: zero-query triage,
 budgeted LLM tool calls, then continuous sampling with a load guard.
+Sampling (Phase 3) runs on the scheduler; a server started with
+`--no-scheduler` completes its investigations after Phase 2. Each server
+runs at most `investigator.max_concurrent_per_server` investigations at a
+time (`429` beyond that). Phase 2 is bounded by `phase2_max_tool_rounds`
+and its tool caps, Phase 3 by `phase3_max_duration_seconds`.
+`investigator.queue_depth`, `phase1_timeout_seconds`,
+`phase2_timeout_seconds`, `load_guard_cpu_threshold` and
+`webhooks.callback_enabled` were never used and are no longer in
+`settings.yaml`; a config that still sets one logs a warning.
 
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/webhooks/{provider}` | Inbound alert webhook — verifies signature, dedups, and schedules an investigation |
-| `GET` | `/api/v1/investigations/recent` | Recent investigations (dashboard widget feed) |
+| `GET` | `/api/v1/investigations/recent` | Recent investigations (same data as the dashboard widget) |
 | `GET` | `/api/v1/investigations/{investigation_id}` | Investigation detail: findings + sample counts |
 
 ### `POST /webhooks/{provider}`
@@ -122,6 +166,9 @@ budgeted LLM tool calls, then continuous sampling with a load guard.
 `webhooks.enabled: true` and `webhooks.providers.<provider>.enabled:
 true`, or the endpoint 404s. The raw request body is signature-verified
 (HMAC secret, or OIDC for the `gcp` provider) **before** JSON parsing.
+A provider whose `secret` is empty or still an unset `${VAR}` placeholder
+refuses every request with `503` (and logs why), unless it is `gcp` with
+OIDC configured.
 
 Response (`202 Accepted`):
 
@@ -134,6 +181,18 @@ Response (`202 Accepted`):
   "server_id": "default"
 }
 ```
+
+**Which server.** The alert must name a server SeeQL monitors (a
+configured, active entry under `servers:`). The name is read from, in
+order, the alert's `server_id`, `instance`, `host` or `database_id` label,
+then its top-level `server_id`, `instance` or `host` field. A Cloud SQL
+server is also named by its database id, `<project_id>:<cloud_sql_instance_id>`
+(the resource label GCP alerts carry). An alert that names no server goes
+to `webhooks.providers.<provider>.default_server_id`, or to the primary
+server when that is empty. Anything else, including an unknown or inactive
+server, is refused with `422` before it is stored, so an alert can't open
+investigations for servers that don't exist: at most
+`max_concurrent_per_server` per monitored server run at once.
 
 If the same `(provider, external_id)` arrives again within
 `webhooks.dedup_window_minutes`, it attaches to the existing
@@ -148,8 +207,26 @@ investigation instead of creating a new one:
 ```
 
 Errors: `401` bad signature, `404` webhooks/provider disabled or unknown
-provider, `429` rate-limited or too many concurrent investigations for
-the server.
+provider, `422` the alert names no monitored server, `429` rate-limited or
+too many concurrent investigations for the server, `503` the provider has
+no secret configured or `investigator.enabled` is `false` (the alert is
+not stored; `seeql investigations trigger` and the MCP trigger tool still
+work).
+
+**Rate limits.** Two token buckets guard the endpoint:
+`webhooks.ip_rate_limit_per_minute` (default 240) per client IP, checked
+before the signature, and `webhooks.rate_limit_per_minute` (default 60)
+per provider, checked after it, so unsigned floods can't use up the
+provider's budget. `0` turns a limit off; a missing, negative or
+non-numeric value means the default.
+
+The buckets live in the API process's memory, so the limits are per
+process: `seeql serve` runs one, but behind several uvicorn workers (or
+several API processes) each keeps its own buckets and N workers let
+through N times the configured rate. Dedup and the per-server cap are read
+from the monitoring database and hold across processes, except that each
+is a check followed by an insert: the same alert, or alerts for the same
+server, arriving at the same moment on different workers can each pass.
 
 ### `GET /api/v1/investigations/recent`
 
@@ -269,6 +346,18 @@ for a per-page tour.
 
 HTMX partials live under `/dashboard/partials/*` and are not intended
 for direct API consumption.
+
+Every page and partial takes `?server=<id>` (default: the default server)
+and shows only that server's data.
+
+Statement text the dashboard displays (lock waits, open transactions,
+slow-log repeaters, query samples and the conditions in EXPLAIN plans) has
+its literal values masked: strings, numbers, comments and emails become
+`?`, keywords and identifiers stay. Set `dashboard.show_sql_literals: true`
+to show it as captured. Statements offered for copying (`KILL <pid>`,
+`ALTER TABLE ... ADD INDEX`) are built from ids and identifiers and are
+never masked. The JSON endpoints (`/data/*`, `/api/v1/*`) return stored
+text unchanged; protect them with `api.protect_reads`.
 
 ## Prometheus metrics
 

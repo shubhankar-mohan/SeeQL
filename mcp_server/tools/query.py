@@ -37,7 +37,7 @@ def register(mcp, safety: MCPSafety) -> None:
     ) -> list[dict]:
         def _impl(metric=metric, server=server, limit=limit):
             return _top_queries_impl(metric, server, limit)
-        return wrap_tool(safety, "seeql_top_queries", _impl)(
+        return wrap_tool(safety, "seeql_top_queries", _impl, returns_list=True)(
             metric=metric, server=server, limit=limit,
         )
 
@@ -45,9 +45,11 @@ def register(mcp, safety: MCPSafety) -> None:
         name="seeql_get_query_history",
         description=(
             "Per-digest performance trend — avg_time_sec, exec_count, "
-            "rows_examined over the last N days (default 7). Also returns "
-            "the latest cached EXPLAIN if one was captured. Use this to "
-            "answer 'when did this digest start getting slow?'."
+            "rows_examined over the last N days (default 7): a summary "
+            "(window, first/last/min/max avg_time_sec, largest increase), "
+            "the latest cached EXPLAIN if one was captured, and up to 60 "
+            "evenly spaced points, newest first. Use this to answer 'when "
+            "did this digest start getting slow?'."
         ),
     )
     def get_query_history_tool(digest: str, days: int = 7) -> dict:
@@ -76,19 +78,21 @@ def register(mcp, safety: MCPSafety) -> None:
         name="seeql_search_slow_log",
         description=(
             "Keyword-search the slow query log (populated by GCP Cloud "
-            "Logging). Returns query_time_sec, lock_time_sec, rows "
+            "Logging) over the last `hours` (default 24, max 168). "
+            "Returns query_time_sec, lock_time_sec, rows "
             "examined/sent, and the matched SQL statement — with literal "
             "values (strings, numbers) masked by default "
             "(agent.redact_sql_literals). Structure and keywords survive, "
             "so this still shows more shape than the digest-ified form, "
-            "just not raw parameter values."
+            "just not raw parameter values. The keyword is matched against "
+            "that masked text: search for tables, columns or query shape."
         ),
     )
-    def search_slow_log_tool(keyword: str, limit: int = 10) -> dict:
-        def _impl(keyword=keyword, limit=limit):
-            return _search_slow_log_impl(keyword, limit)
+    def search_slow_log_tool(keyword: str, limit: int = 10, hours: int = 24) -> dict:
+        def _impl(keyword=keyword, limit=limit, hours=hours):
+            return _search_slow_log_impl(keyword, limit, hours)
         return wrap_tool(safety, "seeql_search_slow_log", _impl)(
-            keyword=keyword, limit=limit,
+            keyword=keyword, limit=limit, hours=hours,
         )
 
     @mcp.tool(
@@ -102,7 +106,7 @@ def register(mcp, safety: MCPSafety) -> None:
     def get_recent_analyses_tool(hours: int = 24, limit: int = 10) -> list[dict]:
         def _impl(hours=hours, limit=limit):
             return _recent_analyses_impl(hours, limit)
-        return wrap_tool(safety, "seeql_get_recent_analyses", _impl)(
+        return wrap_tool(safety, "seeql_get_recent_analyses", _impl, returns_list=True)(
             hours=hours, limit=limit,
         )
 
@@ -178,11 +182,12 @@ def _run_explain_impl(digest: str) -> dict:
     return _tool_run_explain({"digest": digest})
 
 
-def _search_slow_log_impl(keyword: str, limit: int) -> dict:
+def _search_slow_log_impl(keyword: str, limit: int, hours: int = 24) -> dict:
     from agent.tools import _tool_search_slow_log
     return _tool_search_slow_log({
         "keyword": keyword,
         "limit": max(1, min(limit, 50)),
+        "hours": hours,
     })
 
 

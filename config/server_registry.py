@@ -72,7 +72,8 @@ class ServerRegistry:
                     tags=srv_cfg.get("tags", {}),
                     db_config={
                         k: srv_cfg[k]
-                        for k in ("host", "port", "user", "password", "database", "pool_size", "connect_timeout")
+                        for k in ("host", "port", "user", "password", "database", "pool_size", "connect_timeout",
+                                  "lock_wait_timeout", "max_execution_time_ms", "read_timeout", "write_timeout")
                         if k in srv_cfg
                     },
                     gcp_config=srv_cfg.get("gcp", {}),

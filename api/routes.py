@@ -18,10 +18,12 @@ def health():
     prod_ok = check_prod_connection()
     mon_ok = check_mon_connection()
     status = "healthy" if (prod_ok and mon_ok) else "degraded"
+    from storage.retention import retention_status
     return {
         "status": status,
         "production_db": "ok" if prod_ok else "error",
         "monitoring_db": "ok" if mon_ok else "error",
+        "retention": retention_status() or None,  # last run in this process
     }
 
 

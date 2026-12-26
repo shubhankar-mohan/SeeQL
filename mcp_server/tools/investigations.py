@@ -33,10 +33,13 @@ def register(mcp, safety: MCPSafety) -> None:
         limit: int = 20,
     ) -> list[dict]:
         def _impl(status=None, server=None, limit=20):
-            return _list_investigations_impl(status, server, limit)
-        return wrap_tool(safety, "seeql_list_investigations", _impl)(
-            status=status, server=server, limit=limit,
-        )
+            return _list_investigations_impl(
+                status, server, limit, allowed=safety.allowed_or_none(),
+            )
+        return wrap_tool(
+            safety, "seeql_list_investigations", _impl,
+            server_scoped=False, returns_list=True,
+        )(status=status, server=server, limit=limit)
 
     @mcp.tool(
         name="seeql_get_investigation",
@@ -50,8 +53,10 @@ def register(mcp, safety: MCPSafety) -> None:
     )
     def get_investigation_tool(id: int) -> dict:
         def _impl(id: int):
-            return _get_investigation_impl(id)
-        return wrap_tool(safety, "seeql_get_investigation", _impl)(id=id)
+            return _get_investigation_impl(id, safety=safety)
+        return wrap_tool(
+            safety, "seeql_get_investigation", _impl, server_scoped=False,
+        )(id=id)
 
 
 # ---------------------------------------------------------------------------
@@ -62,7 +67,10 @@ def _list_investigations_impl(
     status: str | None,
     server: str | None,
     limit: int,
+    allowed: list[str] | None = None,
 ) -> list[dict]:
+    """Recent investigations; with no `server`, only those of `allowed`
+    servers when an allowlist is given."""
     from storage.connection import get_mon_reader
 
     where: list[str] = []
@@ -70,6 +78,9 @@ def _list_investigations_impl(
     if server:
         where.append("i.server_id = ?")
         params.append(server)
+    elif allowed:
+        where.append(f"i.server_id IN ({','.join('?' * len(allowed))})")
+        params.extend(allowed)
     if status:
         where.append("i.status = ?")
         params.append(status)
@@ -93,7 +104,9 @@ def _list_investigations_impl(
         return [dict(r) for r in rows]
 
 
-def _get_investigation_impl(investigation_id: int) -> dict:
+def _get_investigation_impl(investigation_id: int, safety=None) -> dict:
+    """Investigation detail. With `safety`, raises ToolRejected when the
+    investigation's server is not in mcp.allowed_servers."""
     from storage.connection import get_mon_reader
     with get_mon_reader() as conn:
         inv_row = conn.execute(
@@ -109,6 +122,8 @@ def _get_investigation_impl(investigation_id: int) -> dict:
         if inv_row is None:
             return {"error": f"investigation {investigation_id} not found"}
         investigation = dict(inv_row)
+        if safety is not None:
+            safety.require_allowed(investigation.get("server_id"))
 
         findings = [
             dict(r)

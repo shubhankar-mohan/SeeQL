@@ -16,7 +16,7 @@ import re as _re_ident
 import time
 
 from agent import queries as Q
-from agent.redact import maybe_redact
+from agent.redact import maybe_redact, maybe_redact_error
 # MySQL error codes that are transient and worth retrying. Reuse the single
 # source of truth in collectors/base.py rather than duplicating the set (they
 # had drifted before; P1-18 spirit). Used by _run_live_query (P1-16): a
@@ -42,15 +42,26 @@ def _valid_identifier(name: str) -> bool:
 
 
 def _reject_non_runnable_sql(sql_text: str) -> dict | None:
-    """Shared guard for explain_query and run_explain's live fallback.
+    """Shared guard for every path that sends statement text to prod
+    (explain_query and run_explain's live fallback).
 
-    Rejects text that looks like a normalized digest fingerprint (has `?`
-    placeholders) or a truncated sample (ellipsis) before it reaches
+    Rejects stacked statements: any `;` other than trailing ones. run_explain
+    sends the stored `query_sample_text` to prod and used to skip the check
+    explain_query had, so a stored `SELECT 1; SET GLOBAL ...` went out in one
+    execute(). The check ignores quoting on purpose: where a string literal
+    ends depends on the server's sql_mode (NO_BACKSLASH_ESCAPES), so a `;`
+    that looks quoted is not trusted either.
+
+    Also rejects text that looks like a normalized digest fingerprint (has
+    `?` placeholders) or a truncated sample (ellipsis) before it reaches
     production -- both are guaranteed to fail there. run_explain's live
     path falls back to `digest_text` when there's no captured
     `query_sample_text`, and used to send that fingerprint straight to prod
     (P1-15). Returns an error dict, or None if `sql_text` passes.
     """
+    if ";" in _re_ident.sub(r"[;\s]+$", "", sql_text):
+        return {"error": "Multiple statements not allowed — only a single "
+                         "SELECT/WITH statement can be EXPLAINed."}
     if "?" in sql_text:
         return {"error": "Query contains `?` placeholders — this looks like a "
                          "digest_text, which is not runnable. Use run_explain(digest) "
@@ -181,9 +192,11 @@ TOOL_DEFINITIONS = [
         "name": "get_query_history",
         "description": (
             "Get performance history for a query digest over time. Returns "
-            "avg_time_sec, exec_count, rows_examined trend data. Use this to "
-            "understand WHEN a query started degrading and correlate with "
-            "DDL changes or traffic patterns."
+            "a summary (window, first/last/min/max avg_time_sec, largest "
+            "increase), the latest cached EXPLAIN, and up to 60 evenly "
+            "spaced history points, newest first (avg_time_sec, exec_count, "
+            "rows_examined). Use this to understand WHEN a query started "
+            "degrading and correlate with DDL changes or traffic patterns."
         ),
         "input_schema": {
             "type": "object",
@@ -353,11 +366,15 @@ TOOL_DEFINITIONS = [
         "name": "search_slow_log",
         "description": (
             "Search the slow query log for queries matching a keyword or table name. "
-            "Unlike query digests (which have parameterized ? placeholders), slow log "
-            "entries contain REAL SQL with actual values — useful for seeing exact "
-            "WHERE clause values, understanding query patterns, and identifying which "
-            "users/hosts generate problematic queries. Returns the slowest matching "
-            "entries with timing, user, host, and full SQL text."
+            "Unlike query digests, slow log entries are whole statements as the "
+            "application sent them — useful for seeing exact WHERE clauses, "
+            "understanding query patterns, and identifying which users/hosts "
+            "generate problematic queries. Literal values are masked as ? / '?' "
+            "unless agent.redact_sql_literals is off, and the keyword is matched "
+            "against that masked text: search for tables, columns or query "
+            "shape, not for values. Returns the slowest matching entries from "
+            "the last `hours` (default 24, at most 168) with timing, user, host, "
+            "and SQL text."
         ),
         "input_schema": {
             "type": "object",
@@ -370,6 +387,11 @@ TOOL_DEFINITIONS = [
                     "type": "integer",
                     "description": "Max results to return (default 10)",
                     "default": 10,
+                },
+                "hours": {
+                    "type": "integer",
+                    "description": "How far back to search, in hours (default 24, max 168)",
+                    "default": 24,
                 },
             },
             "required": ["keyword"],
@@ -463,7 +485,8 @@ def execute_tool(name: str, input_data: dict) -> str:
         out = json.dumps(result, default=str)
     except Exception as e:
         logger.error(f"Tool {name} failed: {e}")
-        out = json.dumps({"error": str(e)})
+        # MySQL errors quote statement text and values; mask them like SQL.
+        out = json.dumps({"error": maybe_redact_error(e)})
 
     # Cap the serialized result so a single tool call can't flood the LLM's
     # context window (P1-14). This is advisory context the model reasons
@@ -493,7 +516,7 @@ def _tool_run_explain(input_data: dict) -> dict:
         # Get query text — prefer query_sample_text (real SQL) over digest_text (parameterized)
         digest_row = conn.execute(
             "SELECT digest_text, query_sample_text, schema_name FROM query_digest_snapshots "
-            "WHERE digest = ? AND server_id = ? ORDER BY snapshot_time DESC LIMIT 1",
+            "WHERE digest = ? AND +server_id = ? ORDER BY snapshot_time DESC LIMIT 1",
             (digest, sid)
         ).fetchone()
 
@@ -549,7 +572,7 @@ def _tool_run_explain(input_data: dict) -> dict:
                     "explain": json.loads(explain_json),
                 }
     except Exception as e:
-        return {"error": f"EXPLAIN failed: {e}", "source": "live"}
+        return {"error": f"EXPLAIN failed: {maybe_redact_error(e)}", "source": "live"}
 
     return {"error": "No EXPLAIN result", "source": "live"}
 
@@ -593,7 +616,7 @@ def _tool_get_table_schema(input_data: dict) -> dict:
             if result:
                 return {"source": "live", "create_statement": result[1]}
     except Exception as e:
-        return {"error": f"Failed to get schema: {e}", "source": "live"}
+        return {"error": f"Failed to get schema: {maybe_redact_error(e)}", "source": "live"}
 
     return {"error": f"Table {schema_name}.{table_name} not found", "source": "live"}
 
@@ -619,10 +642,58 @@ def _tool_get_query_history(input_data: dict) -> dict:
             except json.JSONDecodeError:
                 pass
 
+    # Key order matters: execute_tool cuts the serialized result at 16 KB,
+    # so the summary and latest EXPLAIN go first and history is newest
+    # first, evenly downsampled -- a cut can only drop the oldest points,
+    # never the window's end (which is what "when did it get slow?" needs).
+    shown = _downsample_evenly(history, _QUERY_HISTORY_MAX_POINTS)
     return {
         "data_points": len(history),
-        "history": history,
+        "summary": _query_history_summary(history),
         "latest_explain": explain,
+        "history_points": len(shown),
+        "history_order": "newest_first",
+        "history": list(reversed(shown)),
+    }
+
+
+# Points of per-digest history returned; the rest is summarized.
+_QUERY_HISTORY_MAX_POINTS = 60
+
+
+def _downsample_evenly(rows: list, cap: int) -> list:
+    """At most `cap` rows spread evenly over `rows`, keeping the first and
+    the last."""
+    if len(rows) <= cap:
+        return list(rows)
+    last = len(rows) - 1
+    return [rows[round(k * last / (cap - 1))] for k in range(cap)]
+
+
+def _query_history_summary(history: list[dict]) -> dict | None:
+    """Window bounds and the avg_time_sec trend over ALL rows (ascending),
+    including the step where avg_time_sec rose the most."""
+    if not history:
+        return None
+    avgs = [r.get("avg_time_sec") for r in history]
+    known = [a for a in avgs if a is not None]
+    jump = None
+    for prev, cur in zip(history, history[1:]):
+        a, b = prev.get("avg_time_sec"), cur.get("avg_time_sec")
+        if a is not None and b is not None and b > a and (jump is None or b - a > jump[0]):
+            jump = (b - a, prev, cur)
+    return {
+        "window_start": history[0].get("snapshot_time"),
+        "window_end": history[-1].get("snapshot_time"),
+        "avg_time_sec_first": avgs[0],
+        "avg_time_sec_last": avgs[-1],
+        "avg_time_sec_min": min(known) if known else None,
+        "avg_time_sec_max": max(known) if known else None,
+        "largest_increase": None if jump is None else {
+            "at": jump[2].get("snapshot_time"),
+            "from_avg_time_sec": jump[1].get("avg_time_sec"),
+            "to_avg_time_sec": jump[2].get("avg_time_sec"),
+        },
     }
 
 
@@ -912,12 +983,10 @@ def _tool_explain_query(input_data: dict) -> dict:
     if not upper.startswith(("SELECT", "WITH")):
         return {"error": "Only SELECT and WITH (CTE) queries can be EXPLAINed"}
 
-    # Safety: reject if it contains multiple statements
-    if ";" in query.rstrip(";"):
-        return {"error": "Multiple statements not allowed"}
-
-    # Safety: digest_text is a normalized fingerprint with `?` and `…` markers
-    # and may be truncated — it is NOT runnable SQL. Never send it to prod.
+    # Safety: stacked statements (checked in the shared guard, which
+    # run_explain uses too). digest_text is a normalized fingerprint with `?`
+    # and `…` markers and may be truncated — it is NOT runnable SQL. Never
+    # send either to prod.
     non_runnable = _reject_non_runnable_sql(query)
     if non_runnable:
         return non_runnable
@@ -949,12 +1018,33 @@ def _tool_explain_query(input_data: dict) -> dict:
                     "explain": json.loads(explain_json),
                 }
     except Exception as e:
-        return {"error": f"EXPLAIN failed: {e}"}
+        return {"error": f"EXPLAIN failed: {maybe_redact_error(e)}"}
 
     return {"error": "No EXPLAIN result"}
 
 
 # --- Slow log tool implementation ---
+
+# How many candidate rows one search_slow_log call reads and redacts at
+# most, slowest first (see _tool_search_slow_log).
+_SLOW_LOG_SCAN_ROWS = 2000
+# Characters redact_sql writes in place of a literal or comment ('?', /* ? */,
+# -- ?, # ?). A keyword without any of them that matches the redacted text
+# also matches the raw text, so a raw LIKE can prefilter the candidates.
+_REDACTION_MARKS = frozenset("'?/*+-#")
+_ASCII_FOLD = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _slow_log_prefilter(keyword: str) -> str | None:
+    """LIKE pattern that every row whose redacted text contains `keyword`
+    also matches on its raw text, or None when there is no such pattern
+    (the keyword contains a redaction mark, or is only whitespace, so it
+    could match text that exists only after redaction)."""
+    if not keyword.strip() or _REDACTION_MARKS.intersection(keyword):
+        return None
+    escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
 
 def _tool_search_slow_log(input_data: dict) -> dict:
     if not get_config().get("agent", {}).get("slow_log_tool_enabled", True):
@@ -971,17 +1061,37 @@ def _tool_search_slow_log(input_data: dict) -> dict:
     # Clamp to [1, 50] -- an unclamped LLM-supplied limit (P1-14) would
     # otherwise pull an unbounded number of full slow-log rows into context.
     limit = max(1, min(int(input_data.get("limit", 10)), 50))
+    # A substring match can't use an index, so bound the rows it reads: the
+    # log keeps ~20k entries a day on a busy server and 90 days of them.
+    hours = max(1, min(int(input_data.get("hours", 24)), 168))
     sid = _resolve_server_id()
 
+    # Match the keyword against the text the caller is shown, not the raw
+    # statement. Matching raw text and redacting only the output still told
+    # the caller whether a literal (an email, a phone number) appeared in
+    # the log: a yes/no oracle on the values redaction hides. Case is folded
+    # for ASCII only, like the SQL LIKE this replaces. At most
+    # _SLOW_LOG_SCAN_ROWS candidates are read and redacted, slowest first,
+    # so a search costs the same however the log is filled; no candidate
+    # count is reported, since that would be an oracle again.
+    needle = keyword.translate(_ASCII_FOLD)
+    rows = []
     with get_mon_reader() as conn:
-        rows = conn.execute(
+        cursor = conn.execute(
             Q.SEARCH_SLOW_LOG,
-            (sid, f"%{keyword}%", limit),
-        ).fetchall()
+            (sid, f"-{hours} hours", _slow_log_prefilter(keyword), _SLOW_LOG_SCAN_ROWS),
+        )
+        for r in cursor:
+            shown = maybe_redact(r["sql_text"]) if r["sql_text"] else None
+            if shown is not None and needle in shown.translate(_ASCII_FOLD):
+                rows.append((r, shown))
+                if len(rows) >= limit:
+                    break
 
     return {
         "match_count": len(rows),
         "keyword": keyword,
+        "hours": hours,
         "entries": [
             {
                 "time": r["snapshot_time"],
@@ -991,9 +1101,9 @@ def _tool_search_slow_log(input_data: dict) -> dict:
                 "lock_time_sec": r["lock_time_sec"],
                 "rows_sent": r["rows_sent"],
                 "rows_examined": r["rows_examined"],
-                "sql": maybe_redact(r["sql_text"])[:1000] if r["sql_text"] else None,
+                "sql": shown[:1000],
             }
-            for r in rows
+            for r, shown in rows
         ],
     }
 

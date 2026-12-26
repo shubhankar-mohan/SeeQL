@@ -9,7 +9,7 @@ path is mocked.
 
 import json
 from datetime import datetime, timezone
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -138,7 +138,7 @@ class TestPhase1Triage:
         # alert is non-critical => should not proceed.
         _, inv_id = _seed_alert_and_investigation(alert_type="default", severity="warning")
         # Patch LLM to fail if called; this path should not call it.
-        with patch("agent.llm_agent.run_llm_analysis") as mock_llm:
+        with patch("agent.llm_agent.run_llm_analysis", autospec=True) as mock_llm:
             INV.run_investigation(inv_id)
             mock_llm.assert_not_called()
         conn, _ = mon_db_ctx
@@ -163,7 +163,7 @@ class TestPhase1Triage:
             "### Confidence: 0.9\n"  # P3-1: header form, not a bullet
         )
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "critical", "analysis_id": 42},
         ) as mock_llm:
             INV.run_investigation(inv_id)
@@ -180,6 +180,15 @@ class TestPhase1Triage:
 # ---------------------------------------------------------------------------
 
 class TestPhase2:
+    @pytest.fixture(autouse=True)
+    def scheduler(self, monkeypatch):
+        """Phase 3 runs on the scheduler; without one the investigation
+        completes after Phase 2 (see test_investigation_lifecycle.py)."""
+        import scheduler.runner as runner
+        sched = MagicMock()
+        monkeypatch.setattr(runner, "_scheduler_instance", sched)
+        return sched
+
     def _seed_correlator_signal(self, conn, server_id="srv1"):
         """Seed a missing-index signal so Phase 1 proceeds to Phase 2."""
         conn.execute(
@@ -211,7 +220,7 @@ class TestPhase2:
             "### Confidence: 0.9\n"  # P3-1: header form, not a bullet
         )
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "warning", "analysis_id": 7},
         ):
             INV.run_investigation(inv_id)
@@ -226,7 +235,7 @@ class TestPhase2:
         assert any(f["phase"] == 1 and f["kind"] == "correlation" for f in findings)
         assert any(f["phase"] == 2 for f in findings)
 
-    def test_phase2_schedules_phase3_on_low_confidence(self, mon_db_ctx):
+    def test_phase2_schedules_phase3_on_low_confidence(self, mon_db_ctx, scheduler):
         conn, _ = mon_db_ctx
         self._seed_correlator_signal(conn)
         _, inv_id = _seed_alert_and_investigation()
@@ -239,7 +248,7 @@ class TestPhase2:
             "### Confidence: 0.4\n"  # P3-1: header form, not a bullet
         )
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "warning", "analysis_id": 8},
         ):
             INV.run_investigation(inv_id)
@@ -249,13 +258,14 @@ class TestPhase2:
         assert inv["status"] == "phase3"
         assert inv["ended_at"] is None    # still running
         assert inv["phase3_next_run_at"] is not None
+        assert scheduler.add_job.call_args.kwargs["id"] == f"investigation:{inv_id}:phase3"
 
     def test_phase2_llm_unavailable_falls_back(self, mon_db_ctx):
         conn, _ = mon_db_ctx
         self._seed_correlator_signal(conn)
         _, inv_id = _seed_alert_and_investigation(severity="critical")
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             side_effect=RuntimeError("No LLM backend configured"),
         ):
             INV.run_investigation(inv_id)
@@ -275,7 +285,7 @@ class TestPhase2:
         self._seed_correlator_signal(conn)
         _, inv_id = _seed_alert_and_investigation(severity="critical")
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             side_effect=ValueError("LLM blew up"),
         ):
             INV.run_investigation(inv_id)  # must not raise
@@ -328,6 +338,11 @@ class TestDispatchChannelPayload:
     would turn a successful prompt injection into an exfiltration channel
     (RELEASE_AUDIT.md P2-3)."""
 
+    @pytest.fixture(autouse=True)
+    def alerting_on(self, mon_db_ctx):
+        """Findings go out only while alerting is on."""
+        config_module._config["alerting"]["enabled"] = True
+
     def test_outbound_message_excludes_root_cause_free_text(self, mon_db_ctx):
         conn, _ = mon_db_ctx
         TestPhase2()._seed_correlator_signal(conn)
@@ -350,7 +365,7 @@ class TestDispatchChannelPayload:
                 sent.append(alert)
 
         with patch(
-            "agent.llm_agent.run_llm_analysis",
+            "agent.llm_agent.run_llm_analysis", autospec=True,
             return_value={"text": fake_text, "severity": "warning", "analysis_id": 7},
         ), patch("alerting.engine._build_channels", return_value={"fake": _FakeChannel()}):
             INV.run_investigation(inv_id)
@@ -390,7 +405,7 @@ class TestDispatchChannelPayload:
             def send(self, alert):
                 sent.append(alert)
 
-        with patch("agent.llm_agent.run_llm_analysis") as mock_llm, \
+        with patch("agent.llm_agent.run_llm_analysis", autospec=True) as mock_llm, \
              patch("alerting.engine._build_channels", return_value={"fake": _FakeChannel()}):
             INV.run_investigation(inv_id)
             mock_llm.assert_not_called()

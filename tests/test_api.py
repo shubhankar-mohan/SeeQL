@@ -95,9 +95,7 @@ class TestNullDataResilience:
         conn.close()
         # Make seeded rows + the synthesized 'default' server visible.
         import api.query_helpers as qh
-        if qh._reader_conn is not None:
-            qh._reader_conn.close()
-            qh._reader_conn = None
+        qh.reset_reader()
         import config.server_registry as sr
         sr._registry = None
 
@@ -120,13 +118,13 @@ class TestNullDataResilience:
                 (snapshot_time, server_id, digest, digest_text, schema_name,
                  exec_count, total_time_sec, avg_time_sec, max_time_sec,
                  rows_examined, rows_sent)
-                VALUES (datetime('now','-5 minutes'),?,?,?,?,?,?,?,?,?,?)""",
+                VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-5 minutes'),?,?,?,?,?,?,?,?,?,?)""",
              ("default", "0xREGNULL", None, "shop", 100, 30.0, 0.30, 0.5, 9000, 9)),
             ("""INSERT INTO query_digest_snapshots
                 (snapshot_time, server_id, digest, digest_text, schema_name,
                  exec_count, total_time_sec, avg_time_sec, max_time_sec,
                  rows_examined, rows_sent)
-                VALUES (datetime('now','-3 days'),?,?,?,?,?,?,?,?,?,?)""",
+                VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-3 days'),?,?,?,?,?,?,?,?,?,?)""",
              ("default", "0xREGNULL", None, "shop", 50, 1.0, 0.02, 0.05, 100, 5)),
         ])
         resp = api_client.get("/dashboard/todo")
@@ -209,9 +207,7 @@ class TestIncidentsEndpoint:
 
         # Reset any cached reader connection so we pick up the seeded row.
         import api.query_helpers as qh
-        if qh._reader_conn is not None:
-            qh._reader_conn.close()
-            qh._reader_conn = None
+        qh.reset_reader()
 
         resp = api_client.get("/api/v1/incidents/recent?limit=5")
         assert resp.status_code == 200
@@ -274,9 +270,7 @@ class TestSchemasEndpoint:
 
         # Reset cached reader so the new rows are visible
         import api.query_helpers as qh
-        if qh._reader_conn is not None:
-            qh._reader_conn.close()
-            qh._reader_conn = None
+        qh.reset_reader()
 
         resp = api_client.get("/api/v1/schemas")
         body = resp.json()
@@ -387,7 +381,7 @@ class TestPrometheusMetrics:
         conn.execute(
             """INSERT INTO global_status_snapshots
                (snapshot_time, server_id, variable_name, raw_value)
-               VALUES (datetime('now','-30 minutes'), 'default', 'Threads_running', 42)"""
+               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now','-30 minutes'), 'default', 'Threads_running', 42)"""
         )
         conn.commit()
         conn.close()
@@ -426,7 +420,7 @@ class TestPrometheusMetrics:
             conn.execute(
                 """INSERT INTO global_status_snapshots
                    (snapshot_time, server_id, variable_name, raw_value)
-                   VALUES (datetime('now'), ?, 'Threads_running', 7)""",
+                   VALUES (strftime('%Y-%m-%dT%H:%M:%f','now'), ?, 'Threads_running', 7)""",
                 (sid,),
             )
         conn.commit()
@@ -466,7 +460,7 @@ class TestPrometheusMetrics:
         conn.execute(
             """INSERT INTO global_status_snapshots
                (snapshot_time, server_id, variable_name, raw_value)
-               VALUES (datetime('now'), 'server_transient', 'Threads_running', 99)"""
+               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now'), 'server_transient', 'Threads_running', 99)"""
         )
         conn.commit()
         conn.close()
@@ -481,7 +475,7 @@ class TestPrometheusMetrics:
         conn = sqlite3.connect(db_path)
         conn.execute(
             """UPDATE global_status_snapshots
-               SET snapshot_time = datetime('now','-30 minutes')
+               SET snapshot_time = strftime('%Y-%m-%dT%H:%M:%f','now','-30 minutes')
                WHERE server_id = 'server_transient'"""
         )
         conn.commit()
@@ -519,7 +513,7 @@ class TestPrometheusMetrics:
         conn.execute(
             """INSERT INTO global_status_snapshots
                (snapshot_time, server_id, variable_name, raw_value)
-               VALUES (datetime('now'), 'server_lockheartbeat', 'Threads_running', 5)"""
+               VALUES (strftime('%Y-%m-%dT%H:%M:%f','now'), 'server_lockheartbeat', 'Threads_running', 5)"""
         )
         # Deliberately no lock_wait_snapshots row: this server has been
         # quiet (healthy), not dead.
@@ -538,7 +532,7 @@ class TestPrometheusMetrics:
         conn = sqlite3.connect(db_path)
         conn.execute(
             """UPDATE global_status_snapshots
-               SET snapshot_time = datetime('now','-30 minutes')
+               SET snapshot_time = strftime('%Y-%m-%dT%H:%M:%f','now','-30 minutes')
                WHERE server_id = 'server_lockheartbeat'"""
         )
         conn.commit()

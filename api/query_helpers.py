@@ -2,8 +2,13 @@
 
 import sqlite3
 import logging
+import threading
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from fastapi import HTTPException
+
 from config import get_mon_db_config
 
 logger = logging.getLogger(__name__)
@@ -16,34 +21,55 @@ RANGE_MAP = {
     "7d": timedelta(days=7),
     "30d": timedelta(days=30),
 }
+# Longest window a custom from/to may ask for: the largest preset.
+MAX_RANGE = RANGE_MAP["30d"]
 
-# Module-level shared read connection (separate from the writer)
-_reader_conn: sqlite3.Connection | None = None
+
+def _parse_utc(value: str, name: str) -> datetime:
+    """An ISO8601 bound as naive UTC; a 422 if it isn't one."""
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=422,
+                            detail=f"'{name}' must be an ISO8601 timestamp")
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+    return dt
+
+# One read-only connection per thread (separate from the writer). FastAPI runs
+# sync routes on a thread pool; a single connection shared by every request
+# made concurrent requests corrupt each other's statements ("bad parameter or
+# other API misuse") and queue behind each other. The pool's idle threads exit
+# after a few seconds, which closes their connections, so the number open
+# follows the number of requests actually running.
+_local = threading.local()
+_generation = 0
+
+
+def reset_reader() -> None:
+    """Make every thread open a fresh reader on its next query (tests)."""
+    global _generation
+    _generation += 1
 
 
 def _get_reader() -> sqlite3.Connection:
-    """Get or create a shared read-only SQLite connection for dashboard queries."""
-    global _reader_conn
-    if _reader_conn is not None:
-        try:
-            _reader_conn.execute("SELECT 1")
-            return _reader_conn
-        except Exception:
-            _reader_conn = None
+    """This thread's read-only SQLite connection for dashboard queries."""
+    db_path = str(Path(get_mon_db_config()["path"]))
+    key = (db_path, _generation)
+    conn = getattr(_local, "conn", None)
+    if conn is not None and _local.key == key:
+        return conn
+    if conn is not None:
+        conn.close()
 
-    config = get_mon_db_config()
-    db_path = Path(config["path"])
-
-    conn = sqlite3.connect(
-        str(db_path),
-        check_same_thread=False,
-        timeout=5.0,
-    )
+    conn = sqlite3.connect(db_path, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
-    conn.execute("PRAGMA cache_size = -16000")  # 16MB read cache
-    _reader_conn = conn
-    return _reader_conn
+    # 4 MB per thread: the server can run up to 40 request threads, and the
+    # OS page cache already holds the file, so a bigger cache only adds memory.
+    conn.execute("PRAGMA cache_size = -4000")
+    _local.conn, _local.key = conn, key
+    return conn
 
 
 def parse_time_range(
@@ -55,18 +81,86 @@ def parse_time_range(
 
     Two modes:
     1. Preset: `range_str` in {"1h","6h","24h","7d","30d"} → last N from now.
-    2. Custom: `from_ts` + `to_ts` as ISO8601 → exact window.
+    2. Custom: `from_ts` + `to_ts` as ISO8601 → that window, in naive UTC
+       (the stored format; no offset means UTC). A window longer than
+       MAX_RANGE keeps its end and is cut to MAX_RANGE; an unparseable
+       bound is a 422 (compared as text, `from=0&to=9` matched everything).
 
     If both are supplied, custom wins. If neither, defaults to 24h.
     """
     if from_ts and to_ts:
-        return from_ts, to_ts
+        start, end = _parse_utc(from_ts, "from"), _parse_utc(to_ts, "to")
+        start = max(start, end - MAX_RANGE)
+        return start.isoformat(), end.isoformat()
     delta = RANGE_MAP.get(range_str)
     if delta is None:
         delta = RANGE_MAP["24h"]
     now = datetime.now(timezone.utc)
     start = now - delta
     return start.isoformat(), now.isoformat()
+
+
+# Window filters over the snapshot tables follow two rules, so that cost depends
+# on the window and not on how much history exists:
+#   * compare the raw column to strftime('%Y-%m-%dT%H:%M:%f', 'now', ...), the
+#     stored format; wrapping the column in a function hides it from the index
+#   * write GROUP BY +digest; with a plain GROUP BY digest, SQLite walks the
+#     whole (digest, snapshot_time) index to avoid a sort, ignoring the window
+
+
+# Results of reads over a window of LONG_WINDOW or more (the Queries page and
+# /api/v1/queries/top at 7d/30d, and the regression check's 7-day baseline,
+# aggregate every snapshot in it: the slowest reads the dashboard makes) are
+# kept for CACHE_TTL seconds: two views a minute apart show the same numbers. Keyed by the caller's name, every
+# parameter (the preset or custom bounds, not the now-relative start/end)
+# and the monitoring DB; one thread computes a missing entry while others
+# asking for it wait, so a burst of requests runs the read once.
+CACHE_TTL = 60.0
+LONG_WINDOW = timedelta(days=7)
+_CACHE_MAX = 64
+_clock = time.monotonic
+_cache: dict = {}
+_cache_locks: dict = {}
+_cache_guard = threading.Lock()
+
+
+def cached_window_read(name: str, start: str, end: str, params: dict, compute):
+    """compute(), or its result from the last CACHE_TTL seconds when the
+    window [start, end] is LONG_WINDOW or more. `params` must name every
+    input of compute() other than start/end (range or from/to, server, ...)."""
+    if datetime.fromisoformat(end) - datetime.fromisoformat(start) < LONG_WINDOW:
+        return compute()
+    return cached_read(name, params, compute)
+
+
+def cached_read(name: str, params: dict, compute):
+    """compute(), or its result from the last CACHE_TTL seconds, for a read
+    whose window is always LONG_WINDOW or more. `params` as for
+    cached_window_read."""
+    key = (name, str(Path(get_mon_db_config()["path"])), _generation,
+           tuple(sorted(params.items())))
+    with _cache_guard:
+        hit = _cache.get(key)
+        if hit and hit[0] > _clock():
+            return hit[1]
+        key_lock = _cache_locks.setdefault(key, threading.Lock())
+    with key_lock:
+        with _cache_guard:
+            hit = _cache.get(key)
+            if hit and hit[0] > _clock():
+                return hit[1]
+        value = compute()
+        with _cache_guard:
+            now = _clock()
+            for k in [k for k, (expiry, _) in _cache.items() if expiry <= now]:
+                del _cache[k]
+                _cache_locks.pop(k, None)
+            while len(_cache) >= _CACHE_MAX:
+                oldest = min(_cache, key=lambda k: _cache[k][0])
+                del _cache[oldest]
+                _cache_locks.pop(oldest, None)
+            _cache[key] = (now + CACHE_TTL, value)
+        return value
 
 
 def query_rows(sql: str, params: tuple = ()) -> list[dict]:
@@ -83,6 +177,18 @@ def query_single(sql: str, params: tuple = ()) -> dict | None:
     cursor = conn.execute(sql, params)
     row = cursor.fetchone()
     return dict(row) if row else None
+
+
+def has_query_data(server_id: str | None = None) -> bool:
+    """True once any query snapshot exists (for `server_id`, when given).
+    EXISTS stops at the first row; COUNT(*) would read the whole index (9 s
+    on a multi-million-row table)."""
+    if server_id is None:
+        row = query_single("SELECT EXISTS(SELECT 1 FROM query_digest_snapshots) AS has_data")
+    else:
+        row = query_single("SELECT EXISTS(SELECT 1 FROM query_digest_snapshots "
+                           "WHERE server_id = ?) AS has_data", (server_id,))
+    return bool(row and row["has_data"])
 
 
 def resolve_server_id(server: str | None) -> str:

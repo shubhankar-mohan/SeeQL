@@ -12,7 +12,7 @@ import logging
 import threading
 from datetime import datetime, timezone
 
-from mcp_server.safety import MCPSafety, wrap_tool
+from mcp_server.safety import MCPSafety, ToolRejected, wrap_tool
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +25,11 @@ def register(mcp, safety: MCPSafety) -> None:
             "row (provider=mcp) + investigations row, then schedules the "
             "orchestrator. Useful when a human or the MCP client wants RCA "
             "for a specific alert type without going through a real external "
-            "provider. Gated behind mcp.action_tools_enabled + mcp.allow_trigger."
+            "provider. `server` must be an active, configured server (or a Cloud "
+            "SQL server's project:instance id); omitted means the primary. "
+            "Refused when that server already has "
+            "investigator.max_concurrent_per_server open investigations. "
+            "Gated behind mcp.action_tools_enabled + mcp.allow_trigger."
         ),
     )
     def trigger_tool(
@@ -58,10 +62,10 @@ def register(mcp, safety: MCPSafety) -> None:
     )
     def abort_tool(id: int, reason: str = "mcp_abort") -> dict:
         def _impl(id=id, reason=reason):
-            return _abort_impl(id, reason)
-        return wrap_tool(safety, "seeql_abort_investigation", _impl)(
-            id=id, reason=reason,
-        )
+            return _abort_impl(id, reason, safety=safety)
+        return wrap_tool(
+            safety, "seeql_abort_investigation", _impl, server_scoped=False,
+        )(id=id, reason=reason)
 
     @mcp.tool(
         name="seeql_explain_query",
@@ -96,9 +100,31 @@ def _iso() -> str:
 def _trigger_impl(
     alert_type: str, severity: str, server: str | None, summary: str,
 ) -> dict:
+    from config import get_config
     from storage import writer
-    from alerting.investigator import run_investigation
-    sid = server or _default_server()
+    # Same limits as an inbound webhook alert (api/webhook_routes.py), checked
+    # before anything is stored: the server must be one SeeQL monitors, and
+    # it must have a free investigation slot. mcp.allowed_servers (checked by
+    # wrap_tool) only narrows which servers a client may name.
+    if not (get_config().get("investigator") or {}).get("enabled", True):
+        raise ToolRejected(
+            "the investigator is disabled (investigator.enabled: false); "
+            "no investigation was started."
+        )
+    named = server or _default_server()
+    sid = _monitored_server(named)
+    if sid is None:
+        raise ToolRejected(
+            f"server {str(named)[:100]!r} is not a monitored server (unknown or "
+            "inactive); seeql_list_servers lists the configured servers."
+        )
+    cap = _max_concurrent_per_server()
+    if _open_investigations(sid) >= cap:
+        raise ToolRejected(
+            f"server '{sid}' already has {cap} open investigations "
+            "(investigator.max_concurrent_per_server); wait for one to finish "
+            "or abort one with seeql_abort_investigation."
+        )
 
     now = _iso()
     alert_id = writer.write_inbound_alert({
@@ -132,8 +158,17 @@ def _trigger_impl(
     }
 
 
-def _abort_impl(investigation_id: int, reason: str) -> dict:
+def _abort_impl(investigation_id: int, reason: str, safety=None) -> dict:
     from storage import writer
+    if safety is not None and safety.allowed_servers:
+        from storage.connection import get_mon_reader
+        with get_mon_reader() as conn:
+            row = conn.execute(
+                "SELECT server_id FROM investigations WHERE id = ?",
+                (investigation_id,),
+            ).fetchone()
+        if row is not None:
+            safety.require_allowed(row["server_id"])
     # Guarded update: only non-terminal rows are aborted, so a completed or
     # already-aborted investigation is never clobbered (rc == 0).
     rc = writer.abort_investigation(
@@ -209,3 +244,51 @@ def _enqueue(investigation_id: int) -> None:
 def _default_server() -> str:
     from config.server_registry import get_server_registry
     return get_server_registry().get_default_server_id()
+
+
+# The two checks below repeat the webhook route's rule (api/webhook_routes.py:
+# _monitored_server, _active_investigations_for_server and its
+# _DEDUP_STATUSES). That module needs the [api] extra (FastAPI), which an
+# MCP-only install doesn't have, so they are not imported from there; when
+# they move to a module without web dependencies, use them here instead.
+
+# Investigation statuses that hold one of a server's concurrency slots.
+_OPEN_STATUSES = ("queued", "phase1", "phase2", "phase3", "load_guard_paused")
+
+
+def _monitored_server(name: str) -> str | None:
+    """The active, configured server `name` refers to: by server_id, or a
+    Cloud SQL server by its `project_id:cloud_sql_instance_id` database id.
+    None if there is no such server."""
+    from config.server_registry import get_server_registry
+    servers = get_server_registry().get_active_servers()
+    for s in servers:
+        if s.server_id == name:
+            return s.server_id
+    for s in servers:
+        gcp = s.gcp_config or {}
+        if (gcp.get("project_id") and gcp.get("cloud_sql_instance_id")
+                and name == f"{gcp['project_id']}:{gcp['cloud_sql_instance_id']}"):
+            return s.server_id
+    return None
+
+
+def _max_concurrent_per_server() -> int:
+    from config import get_config
+    inv_cfg = get_config().get("investigator", {}) or {}
+    return int(inv_cfg.get("max_concurrent_per_server", 2) or 2)
+
+
+def _open_investigations(server_id: str) -> int:
+    """Investigations of `server_id` that are queued or running. Unlike the
+    webhook route, a failed lookup is not read as 0: the exception reaches
+    wrap_tool, which reports it, and nothing is stored."""
+    from storage.connection import get_mon_reader
+    placeholders = ", ".join(["?"] * len(_OPEN_STATUSES))
+    with get_mon_reader() as conn:
+        row = conn.execute(
+            f"SELECT COUNT(*) AS c FROM investigations "
+            f"WHERE server_id = ? AND status IN ({placeholders})",
+            (server_id, *_OPEN_STATUSES),
+        ).fetchone()
+    return int(row["c"] or 0)

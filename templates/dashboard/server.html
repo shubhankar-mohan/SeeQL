@@ -112,12 +112,12 @@ document.addEventListener('DOMContentLoaded', function() {
 
 SeeQL.refreshServerCharts = function(range) {
     // QPS
-    SeeQL.fetchAndChart('/api/v1/metrics/qps?range=' + range, 'server-qps-chart', {
+    SeeQL.fetchAndChart(SeeQL.withServer('/api/v1/metrics/qps?range=' + range), 'server-qps-chart', {
         label: 'QPS', valueKey: 'value', timeKey: 'snapshot_time', color: '#2d5da1',
     });
 
     // Threads
-    fetch('/api/v1/metrics/threads?range=' + range)
+    fetch(SeeQL.withServer('/api/v1/metrics/threads?range=' + range))
         .then(r => r.json())
         .then(data => {
             SeeQL.createChart('server-threads-chart', {
@@ -134,7 +134,7 @@ SeeQL.refreshServerCharts = function(range) {
         });
 
     // Buffer Pool
-    fetch('/api/v1/metrics/buffer-pool?range=' + range)
+    fetch(SeeQL.withServer('/api/v1/metrics/buffer-pool?range=' + range))
         .then(r => r.json())
         .then(data => {
             SeeQL.createChart('server-bp-chart', {
@@ -152,7 +152,7 @@ SeeQL.refreshServerCharts = function(range) {
         });
 
     // InnoDB
-    fetch('/api/v1/metrics/innodb?range=' + range + '&metrics=rows_read,rows_inserted,rows_updated,rows_deleted')
+    fetch(SeeQL.withServer('/api/v1/metrics/innodb?range=' + range + '&metrics=rows_read,rows_inserted,rows_updated,rows_deleted'))
         .then(r => r.json())
         .then(data => {
             const grouped = {};

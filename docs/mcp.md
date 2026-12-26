@@ -98,6 +98,13 @@ curl -i -X POST http://127.0.0.1:8765/mcp \
   -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
 ```
 
+With `auth: bearer` (the default) the token comes from `SEEQL_MCP_TOKEN`
+(or `mcp.http.auth_token`). If it is unset — including the shipped
+`"${SEEQL_MCP_TOKEN}"` placeholder left unresolved — the server refuses to
+start on a non-loopback bind, and on a loopback bind starts without
+authentication and logs a warning. The placeholder text is never accepted
+as a token.
+
 If you bind to a non-loopback interface with `auth: none`, the server
 logs a loud warning.
 
@@ -114,6 +121,7 @@ mcp:
   allow_trigger: false                # Fine-grain: seeql_trigger_investigation
   allow_abort: false                  # Fine-grain: seeql_abort_investigation
   allow_explain_query: false          # Fine-grain: seeql_explain_query
+  max_response_bytes: 65536           # Cap per tool response; 0 = no cap
   budget:
     live_calls_per_session: 30        # How many live-MySQL tool calls the client may make
     explain_calls_per_session: 5      # Hard cap on arbitrary EXPLAIN
@@ -122,8 +130,46 @@ mcp:
     bind: "127.0.0.1"
     port: 8765
     auth: "bearer"                    # bearer | none
-    auth_token: "${SEEQL_MCP_TOKEN}"  # env-var-substituted
+    auth_token: "${SEEQL_MCP_TOKEN}"  # env-var-substituted; unset = no token
 ```
+
+### Server allowlist
+
+With `allowed_servers` set, every tool and resource checks the server it
+actually reads: an explicit `server` argument, otherwise the registry's
+default server (including tools that take no `server` argument, such as
+`seeql_get_query_history` or `seeql_get_lock_graph`), or the row's server
+for id-based tools (`seeql_get_incident`, `seeql_get_investigation`,
+`seeql_replay_incident`, `seeql_abort_investigation` and the matching
+resources). If the default server is not on the list, calls that rely on
+it are refused — pass `server` explicitly. `seeql_list_servers`,
+`seeql_list_incidents`, `seeql_list_investigations` and the `recent`
+resources only list allowed servers.
+
+### Response size
+
+Every tool response is capped at `mcp.max_response_bytes` (default 64 KB of
+JSON, about 16k tokens). A larger result is cut to fit and says so: a JSON
+object gets a leading `_truncated` field (original size, the cap, and a
+hint to narrow the request), and a list keeps its leading items and ends
+with a `{"_truncated": {...}}` item carrying `items_shown` and
+`items_total`. Set it to `0` to turn the cap off.
+
+Some tools are also bounded at the source:
+
+- `seeql_replay_window` accepts windows of at most 24 hours.
+- Replay timelines are sampled evenly across the window (at most 100
+  anomalies, 50 lock waits, 50 DDL changes, 20 deadlocks, 10
+  `Threads_running` samples) with a line stating how many rows were left
+  out. The replay tools return `timeline_md` and `analysis_md`; the
+  rendered markdown is only in the `seeql://incidents/{id}/replay.md`
+  resource.
+- `seeql_get_recent_ddl_changes` and the `recent_ddl` rows of
+  `seeql_find_missing_index_candidates` list `indexes_added` /
+  `indexes_dropped` instead of the full old/new `CREATE TABLE` text (use
+  `seeql_get_table_schema` for the current DDL).
+- `seeql_find_missing_index_candidates` de-duplicates `suspect_digests` and
+  keeps the first 20 (`suspect_digests_dropped` says how many were cut).
 
 ## Tool surface
 
@@ -138,16 +184,16 @@ mcp:
 | `seeql_list_incidents` | Gap-clustered anomaly windows. |
 | `seeql_get_incident` | Window + constituent anomaly events. |
 | `seeql_replay_incident` | Chronological timeline + optional LLM RCA. |
-| `seeql_replay_window` | Same, for arbitrary time ranges. |
+| `seeql_replay_window` | Same, for an arbitrary window of up to 24 hours. |
 | `seeql_top_queries` | Top-N digests by total_time / avg / ratio / rows. |
 | `seeql_get_query_history` | Per-digest trend + latest cached EXPLAIN. |
 | `seeql_run_explain` | Cached EXPLAIN for a digest. |
-| `seeql_search_slow_log` | Keyword search in slow query log. |
+| `seeql_search_slow_log` | Keyword search in the slow query log over the last `hours` (default 24, max 168). The keyword is matched against the redacted text (`agent.redact_sql_literals`), so a literal value can't be searched for. |
 | `seeql_find_missing_index_candidates` | Missing-index correlator. |
 | `seeql_get_table_schema` | Cached DDL with live fallback. |
-| `seeql_list_unused_indexes` | `sys.schema_unused_indexes` snapshot. |
-| `seeql_list_redundant_indexes` | `sys.schema_redundant_indexes` snapshot. |
-| `seeql_get_recent_ddl_changes` | DDL history for correlation. |
+| `seeql_list_unused_indexes` | Latest `sys.schema_unused_indexes` snapshot. |
+| `seeql_list_redundant_indexes` | Latest `sys.schema_redundant_indexes` snapshot. |
+| `seeql_get_recent_ddl_changes` | DDL history for correlation (index names added/dropped). |
 | `seeql_get_lock_graph` | Recent lock + txn snapshot. |
 | `seeql_get_recent_analyses` | Agent's prior findings (check this first). |
 
@@ -174,6 +220,13 @@ Each call consumes one slot from `budget.live_calls_per_session`.
 
 When a gate is off, the tool call returns a structured error (`rejected_by:
 mcp_safety`) so the LLM naturally backs off.
+
+`seeql_trigger_investigation` follows the same limits as an inbound webhook
+alert: `server` must be an active, configured server (or a Cloud SQL
+server's `project:instance` id; omitted means the primary), and the call is
+refused while that server has `investigator.max_concurrent_per_server` open
+investigations or while `investigator.enabled` is false. A refused trigger
+stores nothing.
 
 ## Resources
 

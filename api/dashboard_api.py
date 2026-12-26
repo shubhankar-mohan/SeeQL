@@ -1,8 +1,16 @@
 """JSON API endpoints for dashboard charts and data tables."""
 
 import logging
+import math
+from datetime import datetime
+
 from fastapi import APIRouter, Query as QueryParam
-from api.query_helpers import parse_time_range, query_rows, query_single, resolve_server_id
+from api.digest_window import increases, latest_in_window, regressions, window_totals
+from api.query_helpers import (
+    cached_read, cached_window_read, parse_time_range, query_rows, query_single,
+    resolve_server_id,
+)
+from storage.schema_tables import current_tables_sql
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1", tags=["dashboard-api"])
@@ -23,6 +31,10 @@ def _sp(server: str | None, *other_params) -> tuple:
 # ---------------------------------------------------------------------------
 # Queries
 # ---------------------------------------------------------------------------
+
+_TOP_COUNTERS = ("exec_count", "total_time_sec", "rows_examined", "rows_sent", "full_scans",
+                 "no_index_used", "tmp_tables", "tmp_disk_tables")
+
 
 @router.get("/queries/top",
     summary="Top-N queries by metric",
@@ -52,42 +64,33 @@ def queries_top(
     }
     sort_col = sort if sort in allowed_sorts else "total_time_sec"
 
-    # Build optional filters
-    extra_where = ""
-    extra_params: list = []
+    # Window values from cumulative counters: see api/digest_window.py.
+    params: dict = {"start": start, "end": end, "limit": limit}
+    where = ""
+    if server:
+        where += " AND server_id = :sid"
+        params["sid"] = server
     if schema:
-        extra_where += " AND schema_name = ?"
-        extra_params.append(schema)
+        where += " AND schema_name = :schema"
+        params["schema"] = schema
     if table:
-        extra_where += " AND digest_text LIKE ?"
-        extra_params.append(f"%{table}%")
+        where += " AND digest_text LIKE :table"
+        params["table"] = f"%{table}%"
 
     sql = f"""
-        SELECT
-            digest,
-            digest_text,
-            schema_name,
-            SUM(exec_count) as exec_count,
-            SUM(total_time_sec) as total_time_sec,
-            AVG(avg_time_sec) as avg_time_sec,
-            MAX(max_time_sec) as max_time_sec,
-            SUM(rows_examined) as rows_examined,
-            SUM(rows_sent) as rows_sent,
-            SUM(full_scans) as full_scans,
-            SUM(no_index_used) as no_index_used,
-            SUM(tmp_tables) as tmp_tables,
-            SUM(tmp_disk_tables) as tmp_disk_tables,
-            MAX(last_seen) as last_seen
-        FROM query_digest_snapshots
-        WHERE snapshot_time BETWEEN ? AND ?
-          {_sf(server)}
-          {extra_where}
-        GROUP BY digest
-        ORDER BY {sort_col} DESC
-        LIMIT ?
+        WITH agg AS ({window_totals(_TOP_COUNTERS, ":start", ":end", where)})
+        SELECT a.digest, l.digest_text, l.schema_name,
+               a.exec_count, a.total_time_sec, a.avg_time_sec, a.max_time_sec,
+               a.rows_examined, a.rows_sent, a.full_scans, a.no_index_used,
+               a.tmp_tables, a.tmp_disk_tables, l.last_seen
+        FROM (SELECT * FROM agg ORDER BY {sort_col} DESC, digest LIMIT :limit) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window(
+            "a.digest", ":start", ":end", "AND +server_id = :sid" if server else "")}
+        ORDER BY a.{sort_col} DESC, a.digest
     """
-    params = (start, end, *_sp(server), *extra_params, limit)
-    return query_rows(sql, params)
+    key = {"range": range, "from": from_ts, "to": to_ts, "sort": sort_col, "limit": limit,
+           "server": server, "schema": schema, "table": table}
+    return cached_window_read("queries_top", start, end, key, lambda: query_rows(sql, params))
 
 
 @router.get("/queries/{digest}/trend")
@@ -96,30 +99,37 @@ def query_trend(
     range: str = QueryParam(default="24h"),
     server: str = QueryParam(default=None),
 ):
-    """Latency trend for a specific query digest."""
+    """Latency trend for a specific query digest: per snapshot, the
+    executions, time and rows since the previous snapshot, and their
+    average time (not the stored lifetime average; api/digest_window.py)."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
+    counters = ["exec_count", "total_time_sec", "rows_examined", "rows_sent"]
     sql = f"""
-        SELECT snapshot_time, avg_time_sec, exec_count, total_time_sec,
-               rows_examined, rows_sent
-        FROM query_digest_snapshots
-        WHERE digest = ? AND snapshot_time BETWEEN ? AND ?
-          {_sf(server)}
+        SELECT snapshot_time,
+               SUM(d_total_time_sec) / NULLIF(SUM(d_exec_count), 0) AS avg_time_sec,
+               SUM(d_exec_count) AS exec_count, SUM(d_total_time_sec) AS total_time_sec,
+               SUM(d_rows_examined) AS rows_examined, SUM(d_rows_sent) AS rows_sent
+        FROM ({increases(counters, ":start", ":end",
+                         where="AND digest = :digest AND +server_id = :sid")})
+        GROUP BY snapshot_time
         ORDER BY snapshot_time ASC
     """
-    return query_rows(sql, (digest, start, end, *_sp(server)))
+    return query_rows(sql, {"digest": digest, "start": start, "end": end, "sid": server})
 
 
 @router.get("/queries/{digest}/explain")
 def query_explain(digest: str, server: str = QueryParam(default=None)):
     """Latest EXPLAIN capture for a query digest."""
     server = resolve_server_id(server)
+    # +server_id keeps SQLite on the (digest, captured_at) index; on the
+    # server_id one it walks back through history until the digest turns up.
     sql = f"""
         SELECT captured_at, digest_text, schema_name, explain_json,
                total_time_sec, avg_time_sec, exec_count
         FROM explain_captures
         WHERE digest = ?
-          {_sf(server)}
+          {"AND +server_id = ?" if server else ""}
         ORDER BY captured_at DESC
         LIMIT 1
     """
@@ -131,44 +141,35 @@ def query_regressions(
     threshold: float = QueryParam(default=3.0),
     server: str = QueryParam(default=None),
 ):
-    """Queries with avg_time regression vs 7-day baseline."""
+    """Queries whose average time in the last hour is `threshold` times the
+    7-day baseline's, both from counter increases (api/digest_window.py)."""
     server = resolve_server_id(server)
-    sf = _sf(server)
     sql = f"""
-        WITH recent AS (
-            SELECT digest, digest_text, AVG(avg_time_sec) as recent_avg,
-                   SUM(exec_count) as recent_execs
-            FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-              {sf}
-            GROUP BY digest
-        ),
-        baseline AS (
-            SELECT digest, AVG(avg_time_sec) as baseline_avg
-            FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
-              {sf}
-            GROUP BY digest
-        )
-        SELECT r.digest, r.digest_text, r.recent_avg, b.baseline_avg,
-               r.recent_avg / NULLIF(b.baseline_avg, 0) as regression_factor,
-               r.recent_execs
-        FROM recent r
-        JOIN baseline b ON r.digest = b.digest
-        WHERE b.baseline_avg > 0
-          AND r.recent_avg / b.baseline_avg >= ?
-          AND r.recent_avg >= 0.01
-        ORDER BY regression_factor DESC
-        LIMIT 20
+        SELECT digest, digest_text, recent_avg, baseline_avg, regression_factor, recent_execs
+        FROM ({regressions("AND server_id = ?", min_factor="?", min_recent_avg="0.01")})
     """
-    # CTEs each need server_id param
-    params = (*_sp(server), *_sp(server), threshold)
-    return query_rows(sql, params)
+    # A 7-day read, kept for a minute (api/query_helpers.py).
+    return cached_read("query_regressions", {"server": server, "threshold": threshold},
+                       lambda: query_rows(sql, (server, threshold)))
 
 
 # ---------------------------------------------------------------------------
 # Metrics (for charts)
 # ---------------------------------------------------------------------------
+
+# A chart gets about MAX_POINTS points per series: the window is cut into
+# that many equal time buckets in SQL, so a 30-day chart is no bigger than a
+# 1-day one. A window with fewer snapshots than buckets keeps every snapshot.
+MAX_POINTS = 500
+
+
+def _bucket(start: str, end: str) -> str:
+    """SQL expression numbering the MAX_POINTS time buckets of [start, end]
+    that snapshot_time falls in."""
+    span = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+    width = max(1, math.ceil(span / MAX_POINTS))
+    return f"CAST(strftime('%s', snapshot_time) AS INTEGER) / {width}"
+
 
 @router.get("/metrics/qps",
     summary="Queries per second time series",
@@ -179,15 +180,17 @@ def metrics_qps(
     to_ts: str = QueryParam(default=None, alias="to"),
     server: str = QueryParam(default=None),
 ):
-    """Queries per second over time from global status deltas."""
+    """Queries per second over time from global status deltas: each point
+    is a time bucket's average rate, labelled with its last snapshot."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range, from_ts, to_ts)
     sql = f"""
-        SELECT snapshot_time, per_second as value
+        SELECT MAX(snapshot_time) AS snapshot_time, AVG(per_second) as value
         FROM global_status_snapshots
         WHERE variable_name = 'Queries'
           AND snapshot_time BETWEEN ? AND ?
           {_sf(server)}
+        GROUP BY {_bucket(start, end)}
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -207,16 +210,22 @@ def metrics_threads(
 
     Threads_running is the load-bearing metric during lock cascades; a spike
     in running without a matching spike in connected is a strong incident
-    signal. See Phase 2.11.3 in PLAN.md.
+    signal. See Phase 2.11.3 in PLAN.md. Each point is a time bucket's
+    peak, so a short spike survives a long range.
     """
     server = resolve_server_id(server)
     start, end = parse_time_range(range, from_ts, to_ts)
+    bucket = _bucket(start, end)
+    # Both series are labelled with the bucket's last snapshot of either
+    # variable, so they share the chart's time axis.
     sql = f"""
-        SELECT snapshot_time, variable_name, raw_value as value
+        SELECT MAX(MAX(snapshot_time)) OVER (PARTITION BY {bucket}) AS snapshot_time,
+               variable_name, MAX(raw_value) as value
         FROM global_status_snapshots
         WHERE variable_name IN ('Threads_running', 'Threads_connected')
           AND snapshot_time BETWEEN ? AND ?
           {_sf(server)}
+        GROUP BY {bucket}, variable_name
         ORDER BY snapshot_time ASC
     """
     rows = query_rows(sql, (start, end, *_sp(server)))
@@ -242,6 +251,8 @@ def metrics_buffer_pool(
     """
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
+    # One point per time bucket: its last snapshot (the bare reads/requests
+    # come from the row holding MAX(snapshot_time)).
     sql = f"""
         WITH bucketed AS (
             SELECT snapshot_time,
@@ -254,13 +265,18 @@ def metrics_buffer_pool(
               AND snapshot_time BETWEEN ? AND ?
               {_sf(server)}
             GROUP BY snapshot_time
+        ),
+        last_in_bucket AS (
+            SELECT MAX(snapshot_time) AS snapshot_time, reads, requests
+            FROM bucketed
+            WHERE reads IS NOT NULL AND requests IS NOT NULL
+            GROUP BY {_bucket(start, end)}
         )
         SELECT snapshot_time,
                CASE WHEN requests > 0
                     THEN 100.0 * (1.0 - (CAST(reads AS REAL) / requests))
                     ELSE NULL END AS hit_ratio
-        FROM bucketed
-        WHERE reads IS NOT NULL AND requests IS NOT NULL
+        FROM last_in_bucket
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -280,11 +296,21 @@ def metrics_buffer_pool_pages(
     """
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
+    # One point per snapshot: MySQL reports a row per buffer-pool instance.
+    # Then one per time bucket: its last snapshot (bare columns come from the
+    # row holding MAX(snapshot_time)).
     sql = f"""
-        SELECT snapshot_time, dirty_pages, free_buffers, database_pages
-        FROM buffer_pool_snapshots
-        WHERE snapshot_time BETWEEN ? AND ?
-          {_sf(server)}
+        WITH per_snapshot AS (
+            SELECT snapshot_time, SUM(dirty_pages) AS dirty_pages,
+                   SUM(free_buffers) AS free_buffers, SUM(database_pages) AS database_pages
+            FROM buffer_pool_snapshots
+            WHERE snapshot_time BETWEEN ? AND ?
+              {_sf(server)}
+            GROUP BY snapshot_time
+        )
+        SELECT MAX(snapshot_time) AS snapshot_time, dirty_pages, free_buffers, database_pages
+        FROM per_snapshot
+        GROUP BY {_bucket(start, end)}
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -296,17 +322,19 @@ def metrics_innodb(
     metrics: str = QueryParam(default="rows_read,rows_inserted"),
     server: str = QueryParam(default=None),
 ):
-    """InnoDB metric counters over time."""
+    """InnoDB metric counters over time: per metric, each time bucket's last
+    snapshot (the bare count_value comes from the row holding the MAX)."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
     metric_list = [m.strip() for m in metrics.split(",")]
     placeholders = ",".join("?" * len(metric_list))
     sql = f"""
-        SELECT snapshot_time, metric_name, count_value
+        SELECT MAX(snapshot_time) AS snapshot_time, metric_name, count_value
         FROM innodb_metric_snapshots
         WHERE metric_name IN ({placeholders})
           AND snapshot_time BETWEEN ? AND ?
           {_sf(server)}
+        GROUP BY metric_name, {_bucket(start, end)}
         ORDER BY snapshot_time ASC
     """
     return query_rows(sql, (*metric_list, start, end, *_sp(server)))
@@ -325,17 +353,24 @@ def locks_history(
     """Lock wait counts bucketed over time."""
     server = resolve_server_id(server)
     start, end = parse_time_range(range)
-    bucket_map = {"1m": "%Y-%m-%d %H:%M", "5m": "%Y-%m-%d %H:%M", "1h": "%Y-%m-%d %H"}
-    fmt = bucket_map.get(bucket, "%Y-%m-%d %H:%M")
+    # Bucket labels: 'YYYY-MM-DD HH:MM' (1m, and 5m floored to :00/:05/...)
+    # or 'YYYY-MM-DD HH' (1h). Unknown values fall back to 5m.
+    bucket_exprs = {
+        "1m": "strftime('%Y-%m-%d %H:%M', snapshot_time)",
+        "5m": ("strftime('%Y-%m-%d %H:', snapshot_time) || "
+               "printf('%02d', CAST(strftime('%M', snapshot_time) AS INTEGER) / 5 * 5)"),
+        "1h": "strftime('%Y-%m-%d %H', snapshot_time)",
+    }
+    expr = bucket_exprs.get(bucket, bucket_exprs["5m"])
     sql = f"""
-        SELECT strftime('{fmt}', snapshot_time) as bucket,
+        SELECT {expr} as bucket,
                COUNT(*) as lock_count,
                MAX(wait_seconds) as max_wait,
                AVG(wait_seconds) as avg_wait
         FROM lock_wait_snapshots
         WHERE snapshot_time BETWEEN ? AND ?
           {_sf(server)}
-        GROUP BY strftime('{fmt}', snapshot_time)
+        GROUP BY 1
         ORDER BY bucket ASC
     """
     return query_rows(sql, (start, end, *_sp(server)))
@@ -351,32 +386,36 @@ def locks_history(
 def list_schemas(server: str = QueryParam(default=None)):
     """
     Returns `{schemas: [names], tables: [{schema, name}]}` for the
-    schema/table filter dropdowns on the dashboard. Cached per-request;
-    deduped across `query_digest_snapshots`, `table_io_snapshots`, and
-    `schema_snapshots`.
+    schema/table filter dropdowns on the dashboard, from the latest snapshot of
+    `query_digest_snapshots` and `table_io_snapshots`, and the current tables
+    in `schema_snapshots`.
     """
     server = resolve_server_id(server)
+
+    def latest(table: str) -> str:
+        return (f"AND snapshot_time = (SELECT MAX(snapshot_time) FROM {table} "
+                f"WHERE server_id = ?)")
 
     schemas_sql = f"""
         SELECT name FROM (
             SELECT DISTINCT schema_name AS name
             FROM query_digest_snapshots
             WHERE schema_name IS NOT NULL
+              {latest('query_digest_snapshots')}
               {_sf(server)}
             UNION
             SELECT DISTINCT object_schema AS name
             FROM table_io_snapshots
             WHERE object_schema IS NOT NULL
+              {latest('table_io_snapshots')}
               {_sf(server)}
             UNION
             SELECT DISTINCT table_schema AS name
-            FROM schema_snapshots
-            WHERE table_schema IS NOT NULL
-              {_sf(server)}
+            FROM ({current_tables_sql()})
         )
         ORDER BY name
     """
-    schemas_params = (*_sp(server), *_sp(server), *_sp(server))
+    schemas_params = (server,) * 6  # two per source
     schemas = [r["name"] for r in query_rows(schemas_sql, schemas_params)]
 
     tables_sql = f"""
@@ -384,17 +423,16 @@ def list_schemas(server: str = QueryParam(default=None)):
             SELECT object_schema AS schema, table_name AS name
             FROM table_io_snapshots
             WHERE object_schema IS NOT NULL
+              {latest('table_io_snapshots')}
               {_sf(server)}
             UNION
             SELECT table_schema AS schema, table_name AS name
-            FROM schema_snapshots
-            WHERE table_schema IS NOT NULL
-              {_sf(server)}
+            FROM ({current_tables_sql()})
         )
         GROUP BY schema, name
         ORDER BY schema, name
     """
-    tables_params = (*_sp(server), *_sp(server))
+    tables_params = (server,) * 4
     tables = query_rows(tables_sql, tables_params)
 
     return {"schemas": schemas, "tables": tables}
@@ -413,11 +451,7 @@ def schema_table_sizes(
     sql = f"""
         SELECT table_schema, table_name, table_rows, data_mb, index_mb,
                data_mb + index_mb as total_mb
-        FROM schema_snapshots
-        WHERE snapshot_time = (
-            SELECT MAX(snapshot_time) FROM schema_snapshots WHERE server_id = ?
-        )
-          AND server_id = ?
+        FROM ({current_tables_sql()})
         ORDER BY {order} DESC
     """
     return query_rows(sql, (server, server))

@@ -4,13 +4,35 @@ import json
 import logging
 from fastapi import APIRouter, Request, Query as QueryParam
 from fastapi.responses import HTMLResponse
-from api.query_helpers import query_rows, query_single, resolve_server_id, get_all_servers_for_ui
+from api.query_helpers import (
+    cached_read, cached_window_read, query_rows, query_single, resolve_server_id,
+    get_all_servers_for_ui,
+    has_query_data,
+)
+from api.digest_window import (
+    increases, latest_in_window, regressions as regressions_sql, window_totals,
+)
 from api.remediation import get_remediation
+from api.sql_display import display_explain, display_sql
+from storage.schema_tables import LAST_CREATE_STMT_SQL, current_tables_sql
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["dashboard"])
 
 PAGE_SIZE = 25
+
+_PAGE_COUNTERS = ("exec_count", "total_time_sec", "rows_examined", "rows_sent", "full_scans",
+                  "no_index_used")
+_LAST_HOUR = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-1 hour')"
+_LAST_30_DAYS = "strftime('%Y-%m-%dT%H:%M:%f', 'now', '-30 days')"
+
+
+def _latest(table: str) -> str:
+    """WHERE condition for the selected server's newest snapshot in `table`
+    (named parameter :sid). Every page reads one server: a MAX(snapshot_time)
+    over all servers showed whichever server reported last."""
+    return (f"server_id = :sid AND snapshot_time = "
+            f"(SELECT MAX(snapshot_time) FROM {table} WHERE server_id = :sid)")
 
 
 def _server_context(request: Request, server: str | None = None) -> dict:
@@ -40,10 +62,12 @@ def _server_context(request: Request, server: str | None = None) -> dict:
 @router.get("/dashboard", response_class=HTMLResponse)
 def dashboard_overview(request: Request, server: str = None):
     """Overview page — is the server on fire?"""
-    active_threads = query_rows("""
+    sid = resolve_server_id(server)
+    p = {"sid": sid}
+    active_threads = query_rows(f"""
         SELECT COUNT(*) as cnt FROM processlist_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM processlist_snapshots)
-    """)
+        WHERE {_latest("processlist_snapshots")}
+    """, p)
     thread_count = active_threads[0]["cnt"] if active_threads else 0
 
     # Threads_running is the LOAD-BEARING metric during lock cascades
@@ -52,11 +76,12 @@ def dashboard_overview(request: Request, server: str = None):
     threads_row = query_rows("""
         SELECT variable_name, raw_value FROM global_status_snapshots
         WHERE variable_name IN ('Threads_running', 'Threads_connected')
+          AND server_id = :sid
           AND snapshot_time = (
               SELECT MAX(snapshot_time) FROM global_status_snapshots
-              WHERE variable_name = 'Threads_running'
+              WHERE variable_name = 'Threads_running' AND server_id = :sid
           )
-    """)
+    """, p)
     threads_running = None
     threads_connected = None
     for r in threads_row:
@@ -65,55 +90,55 @@ def dashboard_overview(request: Request, server: str = None):
         elif r["variable_name"] == "Threads_connected":
             threads_connected = r["raw_value"]
 
-    current_locks = query_rows("""
+    current_locks = query_rows(f"""
         SELECT * FROM lock_wait_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM lock_wait_snapshots)
+        WHERE {_latest("lock_wait_snapshots")}
         ORDER BY wait_seconds DESC
-    """)
+    """, p)
 
     # Compute hit ratio from cumulative global_status_snapshots counters
     # (see api.query_helpers.latest_hit_ratio_pct docstring for rationale)
     from api.query_helpers import latest_hit_ratio_pct
-    bp_pages = query_single("""
+    bp_pages = query_single(f"""
         SELECT dirty_pages, free_buffers, database_pages
         FROM buffer_pool_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM buffer_pool_snapshots)
-    """) or {}
+        WHERE {_latest("buffer_pool_snapshots")}
+    """, p) or {}
     bp = {
-        "hit_ratio": latest_hit_ratio_pct(),
+        "hit_ratio": latest_hit_ratio_pct(sid),
         "dirty_pages": bp_pages.get("dirty_pages", 0),
         "free_buffers": bp_pages.get("free_buffers", 0),
         "database_pages": bp_pages.get("database_pages", 0),
     }
 
-    top_query = query_single("""
+    top_query = query_single(f"""
         SELECT digest_text, avg_time_sec, total_time_sec, exec_count
         FROM query_digest_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM query_digest_snapshots)
+        WHERE {_latest("query_digest_snapshots")}
         ORDER BY total_time_sec DESC LIMIT 1
-    """)
+    """, p)
 
     ddl_changes = query_rows("""
         SELECT detected_at, table_schema, table_name, change_type
         FROM ddl_changes
-        WHERE datetime(REPLACE(detected_at,'T',' ')) >= datetime('now', '-24 hours')
+        WHERE server_id = :sid
+          AND detected_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
         ORDER BY detected_at DESC LIMIT 10
-    """)
+    """, p)
 
-    long_txns = query_rows("""
+    long_txns = query_rows(f"""
         SELECT trx_id, age_sec, trx_query, pid
         FROM transaction_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM transaction_snapshots)
+        WHERE {_latest("transaction_snapshots")}
           AND age_sec > 60
         ORDER BY age_sec DESC
-    """)
+    """, p)
 
-    anomaly_count = _get_anomaly_count()
+    anomaly_count = _get_anomaly_count(sid)
 
     # First-run detection (Phase 3.2) — if we've never collected anything,
     # show a neutral WAITING state instead of a false-positive HEALTHY.
-    zero_data_row = query_single("SELECT COUNT(*) as c FROM query_digest_snapshots")
-    zero_data = (zero_data_row or {}).get("c", 0) == 0
+    zero_data = not has_query_data(sid)
 
     lock_count = len(current_locks)
     has_long_locks = any(l["wait_seconds"] > 10 for l in current_locks)
@@ -152,93 +177,73 @@ def dashboard_queries(request: Request, range: str = "24h", sort: str = "total_t
     """Query performance page with pagination."""
     from api.query_helpers import parse_time_range
     start, end = parse_time_range(range)
+    sid = resolve_server_id(server)
 
     allowed_sorts = {"total_time_sec", "avg_time_sec", "exec_count", "rows_examined", "full_scans"}
     sort_col = sort if sort in allowed_sorts else "total_time_sec"
 
+    # 7d/30d windows are kept for a minute (api/query_helpers.py).
+    data = cached_window_read(
+        "dashboard_queries", start, end, {"range": range, "sort": sort_col, "pg": pg, "sid": sid},
+        lambda: _queries_page_data(start, end, sid, sort_col, pg))
+    return request.app.state.templates.TemplateResponse(request, "dashboard/queries.html", {
+        "request": request,
+        **data,
+        "current_range": range,
+        "current_sort": sort_col,
+        "page": "queries",
+        **_server_context(request, server),
+    })
+
+
+def _queries_page_data(start: str, end: str, sid: str, sort_col: str, pg: int) -> dict:
+    """The Queries page's rows, page numbers and regression digests."""
     # Count total
     total_row = query_single("""
         SELECT COUNT(DISTINCT digest) as cnt
         FROM query_digest_snapshots
-        WHERE snapshot_time BETWEEN ? AND ?
-    """, (start, end))
+        WHERE snapshot_time BETWEEN :start AND :end AND server_id = :sid
+    """, {"start": start, "end": end, "sid": sid})
     total_count = total_row["cnt"] if total_row else 0
     total_pages = max(1, (total_count + PAGE_SIZE - 1) // PAGE_SIZE)
     pg = max(1, min(pg, total_pages))
     offset = (pg - 1) * PAGE_SIZE
 
+    # Window values from cumulative counters: see api/digest_window.py.
     queries = query_rows(f"""
-        SELECT
-            digest,
-            SUBSTR(digest_text, 1, 120) as digest_text,
-            schema_name,
-            SUM(exec_count) as exec_count,
-            SUM(total_time_sec) as total_time_sec,
-            AVG(avg_time_sec) as avg_time_sec,
-            MAX(max_time_sec) as max_time_sec,
-            SUM(rows_examined) as rows_examined,
-            SUM(rows_sent) as rows_sent,
-            SUM(full_scans) as full_scans,
-            SUM(no_index_used) as no_index_used,
-            MAX(last_seen) as last_seen
-        FROM query_digest_snapshots
-        WHERE snapshot_time BETWEEN ? AND ?
-        GROUP BY digest
-        ORDER BY {sort_col} DESC
-        LIMIT ? OFFSET ?
-    """, (start, end, PAGE_SIZE, offset))
+        WITH agg AS ({window_totals(_PAGE_COUNTERS, ":start", ":end", "AND server_id = :sid")})
+        SELECT a.digest, SUBSTR(l.digest_text, 1, 120) as digest_text, l.schema_name,
+               a.exec_count, a.total_time_sec, a.avg_time_sec, a.max_time_sec,
+               a.rows_examined, a.rows_sent, a.full_scans, a.no_index_used,
+               l.last_seen
+        FROM (SELECT * FROM agg ORDER BY {sort_col} DESC, digest
+              LIMIT :limit OFFSET :offset) a
+        JOIN query_digest_snapshots l ON l.id = {latest_in_window(
+            "a.digest", ":start", ":end", "AND +server_id = :sid")}
+        ORDER BY a.{sort_col} DESC, a.digest
+    """, {"start": start, "end": end, "sid": sid, "limit": PAGE_SIZE, "offset": offset})
 
-    regressions = query_rows("""
-        WITH recent AS (
-            SELECT digest, AVG(avg_time_sec) as recent_avg
-            FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-            GROUP BY digest
-        ),
-        baseline AS (
-            SELECT digest, AVG(avg_time_sec) as baseline_avg
-            FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
-            GROUP BY digest
-        )
-        SELECT r.digest, r.recent_avg / NULLIF(b.baseline_avg, 0) as factor
-        FROM recent r JOIN baseline b ON r.digest = b.digest
-        WHERE b.baseline_avg > 0 AND r.recent_avg / b.baseline_avg >= 3.0
-          AND r.recent_avg >= 0.01
-    """)
+    # Last hour vs the week before, from counter increases (api/digest_window.py);
+    # a 7-day read, kept for a minute (api/query_helpers.py).
+    regressions = cached_read("queries_page_regressions", {"sid": sid}, lambda: query_rows(f"""
+        SELECT digest FROM ({regressions_sql(
+            "AND server_id = :sid", min_factor="3.0", min_recent_avg="0.01", limit=None)})
+    """, {"sid": sid}))
     regression_digests = {r["digest"] for r in regressions}
-
-    return request.app.state.templates.TemplateResponse(request, "dashboard/queries.html", {
-        "request": request,
-        "queries": queries,
-        "regression_digests": regression_digests,
-        "current_range": range,
-        "current_sort": sort_col,
-        "page": "queries",
-        "pg": pg,
-        "total_pages": total_pages,
-        "total_count": total_count,
-        **_server_context(request, server),
-    })
+    return {"queries": queries, "regression_digests": regression_digests, "pg": pg,
+            "total_pages": total_pages, "total_count": total_count}
 
 
 @router.get("/dashboard/locks", response_class=HTMLResponse)
 def dashboard_locks(request: Request, server: str = None):
     """Locks & transactions page."""
-    current_locks = query_rows("""
-        SELECT * FROM lock_wait_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM lock_wait_snapshots)
-        ORDER BY wait_seconds DESC
-    """)
-    active_txns = query_rows("""
-        SELECT * FROM transaction_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM transaction_snapshots)
-        ORDER BY age_sec DESC
-    """)
-    metadata_locks = query_rows("""
+    p = {"sid": resolve_server_id(server)}
+    current_locks = _current_locks(p)
+    active_txns = _active_txns(p)
+    metadata_locks = query_rows(f"""
         SELECT * FROM metadata_lock_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM metadata_lock_snapshots)
-    """)
+        WHERE {_latest("metadata_lock_snapshots")}
+    """, p)
     return request.app.state.templates.TemplateResponse(request, "dashboard/locks.html", {
         "request": request,
         "current_locks": current_locks,
@@ -252,52 +257,54 @@ def dashboard_locks(request: Request, server: str = None):
 @router.get("/dashboard/schema", response_class=HTMLResponse)
 def dashboard_schema(request: Request, pg_unused: int = 1, pg_redundant: int = 1, server: str = None):
     """Schema changes page with paginated index lists."""
+    sid = resolve_server_id(server)
+    p = {"sid": sid}
     ddl_changes = query_rows("""
         SELECT id, detected_at, table_schema, table_name, change_type,
                SUBSTR(old_ddl, 1, 500) as old_ddl,
                SUBSTR(new_ddl, 1, 500) as new_ddl
         FROM ddl_changes
+        WHERE server_id = :sid
         ORDER BY detected_at DESC LIMIT 20
-    """)
-    table_sizes = query_rows("""
+    """, p)
+    table_sizes = query_rows(f"""
         SELECT table_schema, table_name, table_rows, data_mb, index_mb,
                data_mb + index_mb as total_mb
-        FROM schema_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM schema_snapshots)
+        FROM ({current_tables_sql(sid=":sid")})
         ORDER BY data_mb + index_mb DESC LIMIT 50
-    """)
+    """, p)
 
     # Paginated unused indexes
-    unused_total_row = query_single("""
+    unused_total_row = query_single(f"""
         SELECT COUNT(*) as cnt FROM unused_index_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM unused_index_snapshots)
-    """)
+        WHERE {_latest("unused_index_snapshots")}
+    """, p)
     unused_total = unused_total_row["cnt"] if unused_total_row else 0
     unused_pages = max(1, (unused_total + PAGE_SIZE - 1) // PAGE_SIZE)
     pg_unused = max(1, min(pg_unused, unused_pages))
-    unused_indexes = query_rows("""
+    unused_indexes = query_rows(f"""
         SELECT object_schema, table_name, index_name
         FROM unused_index_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM unused_index_snapshots)
-        LIMIT ? OFFSET ?
-    """, (PAGE_SIZE, (pg_unused - 1) * PAGE_SIZE))
+        WHERE {_latest("unused_index_snapshots")}
+        LIMIT :limit OFFSET :offset
+    """, {**p, "limit": PAGE_SIZE, "offset": (pg_unused - 1) * PAGE_SIZE})
 
     # Paginated redundant indexes
-    red_total_row = query_single("""
+    red_total_row = query_single(f"""
         SELECT COUNT(*) as cnt FROM redundant_index_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM redundant_index_snapshots)
-    """)
+        WHERE {_latest("redundant_index_snapshots")}
+    """, p)
     red_total = red_total_row["cnt"] if red_total_row else 0
     red_pages = max(1, (red_total + PAGE_SIZE - 1) // PAGE_SIZE)
     pg_redundant = max(1, min(pg_redundant, red_pages))
-    redundant_indexes = query_rows("""
+    redundant_indexes = query_rows(f"""
         SELECT table_schema, table_name, redundant_index_name,
                redundant_index_columns, dominant_index_name,
                dominant_index_columns, sql_drop_index
         FROM redundant_index_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM redundant_index_snapshots)
-        LIMIT ? OFFSET ?
-    """, (PAGE_SIZE, (pg_redundant - 1) * PAGE_SIZE))
+        WHERE {_latest("redundant_index_snapshots")}
+        LIMIT :limit OFFSET :offset
+    """, {**p, "limit": PAGE_SIZE, "offset": (pg_redundant - 1) * PAGE_SIZE})
 
     return request.app.state.templates.TemplateResponse(request, "dashboard/schema.html", {
         "request": request,
@@ -319,13 +326,13 @@ def dashboard_schema(request: Request, pg_unused: int = 1, pg_redundant: int = 1
 @router.get("/dashboard/server", response_class=HTMLResponse)
 def dashboard_server(request: Request, server: str = None):
     """Server metrics page."""
-    wait_events = query_rows("""
+    wait_events = query_rows(f"""
         SELECT event_name, count_star, total_wait_sec, avg_wait_sec
         FROM wait_event_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM wait_event_snapshots)
+        WHERE {_latest("wait_event_snapshots")}
           AND total_wait_sec > 0
         ORDER BY total_wait_sec DESC LIMIT 10
-    """)
+    """, {"sid": resolve_server_id(server)})
     return request.app.state.templates.TemplateResponse(request, "dashboard/server.html", {
         "request": request,
         "wait_events": wait_events,
@@ -338,6 +345,8 @@ def dashboard_server(request: Request, server: str = None):
 def dashboard_todo(request: Request, server: str = None):
     """Action center — organized around the 3 DBA purposes."""
     from api.remediation import suggest_indexes, get_queries_to_optimize
+    sid = resolve_server_id(server)
+    p = {"sid": sid}
 
     # =========================================================================
     # SECTION 1: Emergency — stop a crash
@@ -345,21 +354,21 @@ def dashboard_todo(request: Request, server: str = None):
     emergency_items = []
 
     # Active long lock waits
-    long_locks = query_rows("""
+    long_locks = query_rows(f"""
         SELECT waiting_pid, blocking_pid, wait_seconds, waiting_query, blocking_query,
                snapshot_time
         FROM lock_wait_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM lock_wait_snapshots)
+        WHERE {_latest("lock_wait_snapshots")}
           AND wait_seconds > 10
         ORDER BY wait_seconds DESC
-    """)
+    """, p)
     lock_rem = get_remediation("lock_wait")
     for lock in long_locks:
         emergency_items.append({
             "icon": "🚨",
             "title": f"Lock wait {lock['wait_seconds']}s — KILL {lock['blocking_pid']}",
             "detail": f"PID {lock['waiting_pid']} blocked by PID {lock['blocking_pid']}",
-            "query_preview": (lock.get("waiting_query") or "")[:100],
+            "query_preview": (display_sql(lock.get("waiting_query")) or "")[:100],
             "timestamp": lock.get("snapshot_time", ""),
             "diagnosis": lock_rem.get("diagnosis", ""),
             "steps": lock_rem.get("steps", []),
@@ -370,10 +379,10 @@ def dashboard_todo(request: Request, server: str = None):
     # Deadlocks
     deadlocks = query_rows("""
         SELECT parsed_json, snapshot_time FROM innodb_status_snapshots
-        WHERE section_name = 'LATEST DETECTED DEADLOCK'
-          AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-10 minutes')
+        WHERE section_name = 'LATEST DETECTED DEADLOCK' AND server_id = :sid
+          AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-10 minutes')
         ORDER BY snapshot_time DESC LIMIT 1
-    """)
+    """, p)
     if deadlocks and deadlocks[0].get("parsed_json"):
         emergency_items.append({
             "icon": "💀",
@@ -389,21 +398,21 @@ def dashboard_todo(request: Request, server: str = None):
         })
 
     # Long transactions > 120s (critical threshold)
-    critical_txns = query_rows("""
+    critical_txns = query_rows(f"""
         SELECT trx_id, age_sec, trx_query, pid, rows_locked, rows_modified,
                snapshot_time
         FROM transaction_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM transaction_snapshots)
+        WHERE {_latest("transaction_snapshots")}
           AND age_sec > 120
         ORDER BY age_sec DESC
-    """)
+    """, p)
     txn_rem = get_remediation("long_transaction")
     for txn in critical_txns:
         emergency_items.append({
             "icon": "⏳",
             "title": f"Transaction {txn['age_sec']}s — PID {txn['pid']}",
             "detail": f"Rows locked: {txn.get('rows_locked', 0)}, modified: {txn.get('rows_modified', 0)}",
-            "query_preview": (txn.get("trx_query") or "idle")[:100],
+            "query_preview": (display_sql(txn.get("trx_query")) or "idle")[:100],
             "timestamp": txn.get("snapshot_time", ""),
             "diagnosis": txn_rem.get("diagnosis", ""),
             "steps": txn_rem.get("steps", []),
@@ -411,16 +420,18 @@ def dashboard_todo(request: Request, server: str = None):
         })
 
     # Connection near max
+    # +server_id: walk the (variable_name, snapshot_time) index back from
+    # the newest row instead of all of the server's rows.
     threads_connected = query_single("""
         SELECT raw_value as val FROM global_status_snapshots
-        WHERE variable_name = 'Threads_connected'
+        WHERE variable_name = 'Threads_connected' AND +server_id = :sid
         ORDER BY snapshot_time DESC LIMIT 1
-    """)
+    """, p)
     max_connections = query_single("""
         SELECT variable_value as val FROM global_variable_snapshots
-        WHERE variable_name = 'max_connections'
+        WHERE variable_name = 'max_connections' AND +server_id = :sid
         ORDER BY snapshot_time DESC LIMIT 1
-    """)
+    """, p)
     if threads_connected and max_connections:
         try:
             tc = int(threads_connected["val"])
@@ -449,30 +460,15 @@ def dashboard_todo(request: Request, server: str = None):
     # =========================================================================
     diagnostic_items = []
 
-    # Query regressions with frequency
-    regressions = query_rows("""
-        WITH recent AS (
-            SELECT digest, digest_text, schema_name,
-                   AVG(avg_time_sec) as recent_avg,
-                   SUM(exec_count) as recent_execs
-            FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-1 hour')
-            GROUP BY digest
-        ),
-        baseline AS (
-            SELECT digest, AVG(avg_time_sec) as baseline_avg
-            FROM query_digest_snapshots
-            WHERE datetime(REPLACE(snapshot_time,'T',' ')) BETWEEN datetime('now', '-7 days') AND datetime('now', '-1 hour')
-            GROUP BY digest
-        )
-        SELECT r.digest, SUBSTR(r.digest_text, 1, 150) as digest_text,
-               r.recent_avg, b.baseline_avg, r.recent_execs,
-               r.recent_avg / NULLIF(b.baseline_avg, 0) as factor
-        FROM recent r JOIN baseline b ON r.digest = b.digest
-        WHERE b.baseline_avg > 0 AND r.recent_avg / b.baseline_avg >= 3.0
-          AND r.recent_avg >= 0.01
-        ORDER BY factor DESC LIMIT 10
-    """)
+    # Query regressions with frequency: last hour vs the week before, from
+    # counter increases (api/digest_window.py); a 7-day read, kept for a
+    # minute (api/query_helpers.py).
+    regressions = cached_read("todo_regressions", p, lambda: query_rows(f"""
+        SELECT digest, SUBSTR(digest_text, 1, 150) as digest_text,
+               recent_avg, baseline_avg, recent_execs, regression_factor as factor
+        FROM ({regressions_sql(
+            "AND server_id = :sid", min_factor="3.0", min_recent_avg="0.01", limit=10)})
+    """, p))
     reg_rem = get_remediation("query_regression")
     for reg in regressions:
         diagnostic_items.append({
@@ -493,9 +489,10 @@ def dashboard_todo(request: Request, server: str = None):
                SUBSTR(d.old_ddl, 1, 300) as old_ddl,
                SUBSTR(d.new_ddl, 1, 300) as new_ddl
         FROM ddl_changes d
-        WHERE datetime(REPLACE(d.detected_at,'T',' ')) >= datetime('now', '-24 hours')
+        WHERE d.server_id = :sid
+          AND d.detected_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
         ORDER BY d.detected_at DESC LIMIT 10
-    """)
+    """, p)
     # Check if any regressed queries reference DDL-changed tables
     regressed_tables = set()
     for reg in regressions:
@@ -527,7 +524,7 @@ def dashboard_todo(request: Request, server: str = None):
         })
 
     # Anomalies
-    anomalies = _get_anomalies()
+    anomalies = _get_anomalies(sid)
     anom_rem = get_remediation("anomaly")
     for a in anomalies:
         dir_word = "above" if a.direction == "high" else "below"
@@ -545,20 +542,20 @@ def dashboard_todo(request: Request, server: str = None):
         })
 
     # Moderate long transactions (60-120s)
-    moderate_txns = query_rows("""
+    moderate_txns = query_rows(f"""
         SELECT trx_id, age_sec, trx_query, pid, rows_locked, rows_modified,
                snapshot_time
         FROM transaction_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM transaction_snapshots)
+        WHERE {_latest("transaction_snapshots")}
           AND age_sec BETWEEN 60 AND 120
         ORDER BY age_sec DESC
-    """)
+    """, p)
     for txn in moderate_txns:
         diagnostic_items.append({
             "icon": "⏳",
             "title": f"Long transaction: {txn['age_sec']}s (PID {txn['pid']})",
             "detail": f"Rows locked: {txn.get('rows_locked', 0)}, modified: {txn.get('rows_modified', 0)}",
-            "query_preview": (txn.get("trx_query") or "idle")[:100],
+            "query_preview": (display_sql(txn.get("trx_query")) or "idle")[:100],
             "timestamp": txn.get("snapshot_time", ""),
             "frequency": "",
             "diagnosis": txn_rem.get("diagnosis", ""),
@@ -571,37 +568,36 @@ def dashboard_todo(request: Request, server: str = None):
     # =========================================================================
 
     # Queries to optimize (with specific recommendations)
-    queries_to_optimize = get_queries_to_optimize()
+    queries_to_optimize = get_queries_to_optimize(sid)
 
     # Index suggestions
-    index_suggestions = suggest_indexes()
+    index_suggestions = suggest_indexes(sid)
 
     # Unused indexes (top 25 with DROP SQL)
-    unused_indexes = query_rows("""
+    unused_indexes = query_rows(f"""
         SELECT object_schema, table_name, index_name
         FROM unused_index_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM unused_index_snapshots)
+        WHERE {_latest("unused_index_snapshots")}
         LIMIT 25
-    """)
+    """, p)
 
     # Redundant indexes (top 25 with DROP SQL)
-    redundant_indexes = query_rows("""
+    redundant_indexes = query_rows(f"""
         SELECT table_schema, table_name, redundant_index_name,
                redundant_index_columns, dominant_index_name,
                dominant_index_columns, sql_drop_index
         FROM redundant_index_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM redundant_index_snapshots)
+        WHERE {_latest("redundant_index_snapshots")}
         LIMIT 25
-    """)
+    """, p)
 
     # Tables without PK
-    no_pk = query_rows("""
+    no_pk = query_rows(f"""
         SELECT DISTINCT table_schema, table_name
-        FROM schema_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM schema_snapshots)
-          AND create_stmt NOT LIKE '%PRIMARY KEY%'
+        FROM ({current_tables_sql(sid=":sid")}) c
+        WHERE {LAST_CREATE_STMT_SQL} NOT LIKE '%PRIMARY KEY%'
         LIMIT 10
-    """)
+    """, p)
 
     # =========================================================================
     # SECTION 4: Insights — what an engineer should know
@@ -609,14 +605,15 @@ def dashboard_todo(request: Request, server: str = None):
     insights = []
 
     # Table hotspots: most IO
-    table_io = query_rows("""
+    table_io = query_rows(f"""
         SELECT object_schema, table_name,
                SUM(count_read) as reads, SUM(count_write) as writes,
                SUM(total_io_sec) as io_sec
         FROM table_io_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM table_io_snapshots)
+        WHERE {_latest("table_io_snapshots")}
+        GROUP BY object_schema, table_name
         ORDER BY SUM(total_io_sec) DESC LIMIT 5
-    """)
+    """, p)
     if table_io:
         hotspot_lines = []
         for t in table_io:
@@ -640,13 +637,15 @@ def dashboard_todo(request: Request, server: str = None):
                AVG(query_time_sec) as avg_time,
                MAX(query_time_sec) as max_time
         FROM slow_query_log
-        WHERE datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-24 hours')
+        WHERE server_id = :sid
+          AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
         GROUP BY SUBSTR(sql_text, 1, 120)
         HAVING COUNT(*) >= 3
         ORDER BY COUNT(*) DESC LIMIT 5
-    """)
+    """, p)
     if slow_repeaters:
-        lines = [f"{r['cnt']}x | avg {(r['avg_time'] or 0):.2f}s | max {(r['max_time'] or 0):.2f}s | {r['sql_text'][:80]}"
+        lines = [f"{r['cnt']}x | avg {(r['avg_time'] or 0):.2f}s | max {(r['max_time'] or 0):.2f}s | "
+                 f"{(display_sql(r['sql_text']) or '')[:80]}"
                  for r in slow_repeaters]
         insights.append({
             "icon": "🐢",
@@ -655,14 +654,13 @@ def dashboard_todo(request: Request, server: str = None):
         })
 
     # Storage growth: largest tables with index overhead
-    storage = query_rows("""
+    storage = query_rows(f"""
         SELECT table_schema, table_name, table_rows, data_mb, index_mb,
                CASE WHEN data_mb > 0 THEN index_mb / data_mb ELSE 0 END as idx_ratio
-        FROM schema_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM schema_snapshots)
-          AND data_mb > 10
+        FROM ({current_tables_sql(sid=":sid")})
+        WHERE data_mb > 10
         ORDER BY data_mb + index_mb DESC LIMIT 5
-    """)
+    """, p)
     if storage:
         lines = []
         for s in storage:
@@ -684,20 +682,20 @@ def dashboard_todo(request: Request, server: str = None):
         SELECT strftime('%H', snapshot_time) as hour,
                AVG(per_second) as avg_qps
         FROM global_status_snapshots
-        WHERE variable_name = 'Queries' AND per_second IS NOT NULL
-          AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
+        WHERE variable_name = 'Queries' AND per_second IS NOT NULL AND +server_id = :sid
+          AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
         GROUP BY strftime('%H', snapshot_time)
         ORDER BY AVG(per_second) DESC LIMIT 1
-    """)
+    """, p)
     trough = query_single("""
         SELECT strftime('%H', snapshot_time) as hour,
                AVG(per_second) as avg_qps
         FROM global_status_snapshots
-        WHERE variable_name = 'Queries' AND per_second IS NOT NULL
-          AND datetime(REPLACE(snapshot_time,'T',' ')) >= datetime('now', '-7 days')
+        WHERE variable_name = 'Queries' AND per_second IS NOT NULL AND +server_id = :sid
+          AND snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-7 days')
         GROUP BY strftime('%H', snapshot_time)
         ORDER BY AVG(per_second) ASC LIMIT 1
-    """)
+    """, p)
     if peak and trough and peak.get("avg_qps") and trough.get("avg_qps"):
         insights.append({
             "icon": "📈",
@@ -730,19 +728,23 @@ def dashboard_todo(request: Request, server: str = None):
 # ---------------------------------------------------------------------------
 
 @router.get("/api/v1/queries/{digest}/frequency")
-def api_query_frequency(digest: str, range: str = "24h"):
+def api_query_frequency(digest: str, range: str = "24h", server: str = None):
     """Return hourly execution counts for a query digest."""
     from api.query_helpers import parse_time_range
     start, end = parse_time_range(range)
-    rows = query_rows("""
+    sid = resolve_server_id(server)
+    # Executions and average time per hour, from the increases of the
+    # cumulative counters (api/digest_window.py), each counted in the hour
+    # of the snapshot that measured it.
+    rows = query_rows(f"""
         SELECT strftime('%Y-%m-%dT%H:00:00', snapshot_time) as hour,
-               SUM(exec_count) as execs,
-               AVG(avg_time_sec) as avg_time
-        FROM query_digest_snapshots
-        WHERE digest = ? AND snapshot_time BETWEEN ? AND ?
-        GROUP BY strftime('%Y-%m-%dT%H:00:00', snapshot_time)
+               COALESCE(SUM(d_exec_count), 0) as execs,
+               SUM(d_total_time_sec) / NULLIF(SUM(d_exec_count), 0) as avg_time
+        FROM ({increases(["exec_count", "total_time_sec"], ":start", ":end",
+                         where="AND digest = :digest AND +server_id = :sid")})
+        GROUP BY 1
         ORDER BY hour
-    """, (digest, start, end))
+    """, {"digest": digest, "start": start, "end": end, "sid": sid})
     return [dict(r) for r in rows]
 
 
@@ -751,27 +753,29 @@ def api_query_frequency(digest: str, range: str = "24h"):
 # ---------------------------------------------------------------------------
 
 @router.get("/dashboard/partials/health-bar", response_class=HTMLResponse)
-def partial_health_bar(request: Request):
-    active_threads = query_rows("""
+def partial_health_bar(request: Request, server: str = None):
+    sid = resolve_server_id(server)
+    p = {"sid": sid}
+    active_threads = query_rows(f"""
         SELECT COUNT(*) as cnt FROM processlist_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM processlist_snapshots)
-    """)
+        WHERE {_latest("processlist_snapshots")}
+    """, p)
     thread_count = active_threads[0]["cnt"] if active_threads else 0
-    current_locks = query_rows("""
+    current_locks = query_rows(f"""
         SELECT wait_seconds FROM lock_wait_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM lock_wait_snapshots)
-    """)
+        WHERE {_latest("lock_wait_snapshots")}
+    """, p)
     lock_count = len(current_locks)
     has_long_locks = any(l["wait_seconds"] > 10 for l in current_locks)
-    long_txns = query_rows("""
+    long_txns = query_rows(f"""
         SELECT COUNT(*) as cnt FROM transaction_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM transaction_snapshots)
+        WHERE {_latest("transaction_snapshots")}
           AND age_sec > 60
-    """)
+    """, p)
     has_long_txns = (long_txns[0]["cnt"] if long_txns else 0) > 0
     from api.query_helpers import latest_hit_ratio_pct
-    bp = {"hit_ratio": latest_hit_ratio_pct()}
-    anomaly_count = _get_anomaly_count()
+    bp = {"hit_ratio": latest_hit_ratio_pct(sid)}
+    anomaly_count = _get_anomaly_count(sid)
 
     if has_long_locks or lock_count > 5:
         health = "red"
@@ -788,35 +792,37 @@ def partial_health_bar(request: Request):
 
 
 @router.get("/dashboard/partials/active-alerts", response_class=HTMLResponse)
-def partial_active_alerts(request: Request):
+def partial_active_alerts(request: Request, server: str = None):
+    sid = resolve_server_id(server)
+    p = {"sid": sid}
     # First-run detection for Phase 3.2 — show a waiting state instead of
     # "All quiet" when the monitoring DB has no query_digest_snapshots yet.
-    zero_data_row = query_single("SELECT COUNT(*) as c FROM query_digest_snapshots")
-    zero_data = (zero_data_row or {}).get("c", 0) == 0
+    zero_data = not has_query_data(sid)
 
     ddl_changes = query_rows("""
         SELECT detected_at, table_schema, table_name, change_type,
                SUBSTR(old_ddl, 1, 300) as old_ddl,
                SUBSTR(new_ddl, 1, 300) as new_ddl
         FROM ddl_changes
-        WHERE datetime(REPLACE(detected_at,'T',' ')) >= datetime('now', '-24 hours')
+        WHERE server_id = :sid
+          AND detected_at >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-24 hours')
         ORDER BY detected_at DESC LIMIT 10
-    """)
-    long_txns = query_rows("""
+    """, p)
+    long_txns = query_rows(f"""
         SELECT trx_id, age_sec, trx_query, pid
         FROM transaction_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM transaction_snapshots)
+        WHERE {_latest("transaction_snapshots")}
           AND age_sec > 60
         ORDER BY age_sec DESC
-    """)
-    long_locks = query_rows("""
+    """, p)
+    long_locks = query_rows(f"""
         SELECT waiting_pid, blocking_pid, wait_seconds, waiting_query, blocking_query
         FROM lock_wait_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM lock_wait_snapshots)
+        WHERE {_latest("lock_wait_snapshots")}
           AND wait_seconds > 10
         ORDER BY wait_seconds DESC
-    """)
-    anomalies = _get_anomalies()
+    """, p)
+    anomalies = _get_anomalies(sid)
     lock_rem = get_remediation("lock_wait")
     txn_rem = get_remediation("long_transaction")
     ddl_rem = get_remediation("ddl_change")
@@ -831,63 +837,108 @@ def partial_active_alerts(request: Request):
     })
 
 
-@router.get("/dashboard/partials/current-locks", response_class=HTMLResponse)
-def partial_current_locks(request: Request):
-    current_locks = query_rows("""
+def _current_locks(p: dict) -> list[dict]:
+    return query_rows(f"""
         SELECT * FROM lock_wait_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM lock_wait_snapshots)
+        WHERE {_latest("lock_wait_snapshots")}
         ORDER BY wait_seconds DESC
-    """)
+    """, p)
+
+
+def _active_txns(p: dict) -> list[dict]:
+    return query_rows(f"""
+        SELECT * FROM transaction_snapshots
+        WHERE {_latest("transaction_snapshots")}
+        ORDER BY age_sec DESC
+    """, p)
+
+
+@router.get("/dashboard/partials/current-locks", response_class=HTMLResponse)
+def partial_current_locks(request: Request, server: str = None):
+    current_locks = _current_locks({"sid": resolve_server_id(server)})
     return request.app.state.templates.TemplateResponse(request, "partials/current_locks.html", {
         "request": request, "current_locks": current_locks,
     })
 
 
 @router.get("/dashboard/partials/active-transactions", response_class=HTMLResponse)
-def partial_active_transactions(request: Request):
-    active_txns = query_rows("""
-        SELECT * FROM transaction_snapshots
-        WHERE snapshot_time = (SELECT MAX(snapshot_time) FROM transaction_snapshots)
-        ORDER BY age_sec DESC
-    """)
+def partial_active_transactions(request: Request, server: str = None):
+    active_txns = _active_txns({"sid": resolve_server_id(server)})
     return request.app.state.templates.TemplateResponse(request, "partials/active_transactions.html", {
         "request": request, "active_txns": active_txns,
     })
 
 
+@router.get("/dashboard/partials/incidents", response_class=HTMLResponse)
+def partial_incidents(request: Request, server: str = None):
+    """Recent incident cards. Rendered here, autoescaped, rather than built
+    from the JSON API in the browser: an hx-get on JSON swaps the raw body
+    (stored text included) into the page before any script can escape it."""
+    from api.dashboard_api import incidents_recent
+    incidents, error = [], False
+    try:
+        incidents = incidents_recent(limit=5, status=None, server=server)
+    except Exception:
+        logger.exception("recent incidents widget failed")
+        error = True
+    return request.app.state.templates.TemplateResponse(request, "partials/incidents_list.html", {
+        "request": request, "incidents": incidents, "error": error,
+    })
+
+
+@router.get("/dashboard/partials/investigations", response_class=HTMLResponse)
+def partial_investigations(request: Request, server: str = None):
+    """Recent investigation cards; see partial_incidents."""
+    from api.dashboard_api import investigations_recent
+    investigations, error = [], False
+    try:
+        investigations = investigations_recent(limit=8, status=None, server=server)
+    except Exception:
+        logger.exception("recent investigations widget failed")
+        error = True
+    return request.app.state.templates.TemplateResponse(request, "partials/investigations_list.html", {
+        "request": request, "investigations": investigations, "error": error,
+    })
+
+
 @router.get("/dashboard/partials/query-detail/{digest}", response_class=HTMLResponse)
-def partial_query_detail(request: Request, digest: str):
+def partial_query_detail(request: Request, digest: str, server: str = None):
     # Grab the most recent query_sample_text (real SQL with actual parameter
     # values) via a subquery. The LEFT JOIN ensures we still return aggregate
-    # stats even for digests that never captured a sample.
-    query_info = query_single("""
+    # stats even for digests that never captured a sample. Bounded to 30 days,
+    # the longest range the queries page offers.
+    # Counters are window increases (api/digest_window.py). +server_id keeps
+    # SQLite on the (digest, snapshot_time) index.
+    sid = resolve_server_id(server)
+    query_info = query_single(f"""
+        WITH agg AS ({window_totals(
+            ["exec_count", "total_time_sec", "rows_examined", "rows_sent"],
+            _LAST_30_DAYS, where="AND digest = :digest AND +server_id = :sid")})
         SELECT
-            q.digest,
+            a.digest,
             q.digest_text,
             q.schema_name,
-            SUM(q.exec_count) as exec_count,
-            AVG(q.avg_time_sec) as avg_time_sec,
-            SUM(q.total_time_sec) as total_time_sec,
-            SUM(q.rows_examined) as rows_examined,
-            SUM(q.rows_sent) as rows_sent,
+            a.exec_count, a.avg_time_sec, a.total_time_sec, a.rows_examined, a.rows_sent,
             (SELECT query_sample_text
                FROM query_digest_snapshots
-              WHERE digest = ?
+              WHERE digest = :digest AND +server_id = :sid
                 AND query_sample_text IS NOT NULL
               ORDER BY snapshot_time DESC LIMIT 1) as query_sample_text
-        FROM query_digest_snapshots q
-        WHERE q.digest = ?
-        GROUP BY q.digest
-    """, (digest, digest))
+        FROM agg a
+        JOIN query_digest_snapshots q ON q.id = {latest_in_window(
+            "a.digest", _LAST_30_DAYS, where="AND +server_id = :sid")}
+    """, {"digest": digest, "sid": sid})
 
     explain = query_single("""
         SELECT explain_json, captured_at
         FROM explain_captures
-        WHERE digest = ?
+        WHERE digest = ? AND +server_id = ?
         ORDER BY captured_at DESC LIMIT 1
-    """, (digest,))
+    """, (digest, sid))
 
     explain_signals = _analyze_explain(explain)
+    if explain:
+        explain["explain_json"] = display_explain(explain.get("explain_json"))
 
     return request.app.state.templates.TemplateResponse(request, "partials/query_detail.html", {
         "request": request,
@@ -902,8 +953,8 @@ def partial_query_detail(request: Request, digest: str):
 # ---------------------------------------------------------------------------
 
 @router.get("/api/v1/anomalies")
-def api_anomalies():
-    anomalies = _get_anomalies()
+def api_anomalies(server: str = None):
+    anomalies = _get_anomalies(resolve_server_id(server))
     return [
         {"metric": a.metric, "current": a.current, "baseline_mean": a.baseline_mean,
          "baseline_stddev": a.baseline_stddev, "z_score": a.z_score,
@@ -916,17 +967,17 @@ def api_anomalies():
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _get_anomalies():
+def _get_anomalies(server_id: str | None = None):
     try:
         from alerting.anomaly import detect_anomalies
-        return detect_anomalies()
+        return detect_anomalies(server_id)
     except Exception as e:
         logger.debug(f"Anomaly detection unavailable: {e}")
         return []
 
 
-def _get_anomaly_count() -> int:
-    return len(_get_anomalies())
+def _get_anomaly_count(server_id: str | None = None) -> int:
+    return len(_get_anomalies(server_id))
 
 
 def _analyze_explain(explain: dict | None) -> list[dict]:

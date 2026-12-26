@@ -25,7 +25,7 @@ Aggregated stats; the bulk of what the LLM agent sees.
 
 | Collector | Reads | Writes to | Purpose |
 |-----------|-------|-----------|---------|
-| `query_digests` | `performance_schema.events_statements_summary_by_digest` | `query_digest_snapshots` | Query fingerprints with timing/row stats — the single most important data |
+| `query_digests` | `performance_schema.events_statements_summary_by_digest` | `query_digest_snapshots` | Query fingerprints with timing/row stats — the single most important data. Counters are cumulative; readers report a window as the sum of increases between snapshots ([api/digest_window.py](../api/digest_window.py)) |
 | `wait_events` | `performance_schema.events_waits_summary_global_by_event_name` | `wait_event_snapshots` | What MySQL is waiting on |
 | `table_io` | `performance_schema.table_io_waits_summary_by_table` | `table_io_snapshots` | Per-table read/write IO |
 | `innodb_metrics` | `information_schema.INNODB_METRICS` | `innodb_metric_snapshots` | 300+ InnoDB counters |
@@ -35,7 +35,7 @@ Aggregated stats; the bulk of what the LLM agent sees.
 | `execution_stages` | `performance_schema.events_stages_summary_global_by_event_name` | `execution_stage_snapshots` | Time breakdown per execution stage |
 | `explain_capture` | `EXPLAIN FORMAT=JSON <top queries>` | `explain_plans` | Auto-EXPLAIN for the top-N expensive queries |
 | `gcp_metrics` (opt.) | Cloud Monitoring API | `gcp_metric_snapshots` | CPU, memory, disk, network for Cloud SQL |
-| `gcp_slow_log` (opt.) | Cloud Logging API | `slow_query_samples` | Cloud SQL slow query log |
+| `gcp_slow_log` (opt.) | Cloud Logging API | `slow_query_log` | Cloud SQL slow query log: each entry once, at its own timestamp, up to 5000 per cycle (the rest next cycle) |
 
 GCP collectors require the `[gcp]` extra AND a configured
 `gcp.project_id` — see [E003](errors/E003.md) for fallbacks.
@@ -46,29 +46,35 @@ Schema + index analysis — rare events, heavy queries.
 
 | Collector | Reads | Writes to | Purpose |
 |-----------|-------|-----------|---------|
-| `schema_snapshot` | `information_schema.COLUMNS` + `STATISTICS` + `SHOW CREATE TABLE` | `schema_snapshots`, `ddl_changes` | Schema + index fingerprints; diff against last snapshot to detect DDL changes |
-| `unused_indexes` | `performance_schema.table_io_waits_summary_by_index_usage` | `unused_indexes` | Indexes with zero reads |
-| `redundant_indexes` | `information_schema.STATISTICS` | `redundant_indexes` | Prefix-duplicate indexes |
+| `schema_snapshot` | `information_schema.COLUMNS` + `STATISTICS` + `SHOW CREATE TABLE` | `schema_snapshots`, `ddl_changes` | Schema + index fingerprints; diff against last snapshot to detect DDL changes. `SHOW CREATE TABLE` runs for changed and new tables, and once a week per table otherwise (at most 250 a cycle), so each `ddl_changes` row carries the previous CREATE TABLE as `old_ddl`. A table's row is stored only when it changed (fingerprints, a size move over 1% and 1 MB, a stored CREATE TABLE) or every `slow_loop.snapshot_heartbeat_hours` (6); a table no longer found gets one `dropped` row |
+| `unused_indexes` | `sys.schema_unused_indexes` | `unused_index_snapshots` | Indexes with zero reads; the full list, stored when it changes or every heartbeat |
+| `redundant_indexes` | `sys.schema_redundant_indexes` | `redundant_index_snapshots` | Prefix-duplicate indexes; stored like `unused_indexes` |
 | `global_variables` | `SHOW GLOBAL VARIABLES` | `global_variable_snapshots` | Config drift detection |
 
 ## Retention loop — daily
 
 Not a collector — a maintenance job. Deletes rows older than
-`retention.days` (default 90) per-table, respecting overrides:
+`retention.days` (default 90) from every table. A few event tables keep
+their own built-in period instead:
 
-| Table | Default retention |
+| Table | Built-in retention |
 |-------|-------------------|
-| `incident_windows` | 365 d |
-| `ddl_changes` | 365 d |
-| `schema_snapshots` | 180 d |
+| `incident_windows`, `ddl_changes` | 365 d |
+| `agent_analyses`, `alert_history`, `inbound_alerts`, `investigations`, `investigation_findings` | 180 d |
 | `anomaly_events` | 90 d |
-| `agent_analyses` | 90 d |
-| `lock_wait_snapshots` | 30 d |
-| `processlist_snapshots` | 7 d |
+| `investigation_samples` | 30 d |
+| everything else | `retention.days` (90 d) |
 
-Auto-shrink: when the DB exceeds `monitoring_db.max_size_mb`
-(default 5 GB), retention temporarily tightens table-by-table from
-highest-volume to lowest until size is under the limit.
+Anomaly events and analyses that a kept incident window links to are kept
+as long as the window.
+
+Any table can get its own period under `retention.overrides` (for
+example `processlist_snapshots: 7`); an override wins over both.
+
+Auto-shrink: when live data passes 90% of `monitoring_db.max_size_mb`
+(default 5 GB), the tables on `retention.days` are shortened just enough
+to fit; see [config.md](config.md#retention). Tables with a built-in or
+overridden period keep it.
 
 ## Permissions
 

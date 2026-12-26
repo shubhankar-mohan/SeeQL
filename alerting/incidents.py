@@ -5,12 +5,13 @@ Groups rows in `anomaly_events` into `incident_windows` using gap-based
 clustering with a max-duration cap:
 
 1. Query ungrouped events (incident_id IS NULL) for a server, ordered by time.
-2. For each event, find the most recent OPEN incident for this server (status
-   'detected' or 'analyzed' — i.e. not yet 'resolved') whose `end_time` is
-   within `incident_gap_minutes` of the event AND whose total duration is
-   under `incident_max_duration_minutes`.
-3. If found, extend that incident (push end_time, merge metric, bump count,
-   upgrade severity). Otherwise create a new one.
+2. For each event, find the nearest OPEN incident for this server (status
+   'detected' or 'analyzed' — i.e. not yet 'resolved') whose span widened by
+   `incident_gap_minutes` on both sides contains the event AND whose total
+   duration, with the event added, stays under
+   `incident_max_duration_minutes`.
+3. If found, extend that incident (widen start/end, merge metric, bump
+   count, upgrade severity). Otherwise create a new one.
 4. Set `incident_id` on the event.
 
 All writes happen inside a single connection so `event_count` and
@@ -18,8 +19,13 @@ All writes happen inside a single connection so `event_count` and
 autocommit-on-exit gives us transaction semantics for the whole batch.
 
 Returns the list of newly-created incident IDs so the scheduler can fire a
-Slack notification (see Phase 1.11) only for *new* incidents — not for
-extensions of existing ones.
+Slack notification (see Phase 1.11) and an LLM analysis only for *new*
+incidents — not for extensions of existing ones, and not for continuations:
+a window opened within the continuation period (the larger of the gap and
+`incident_resolve_quiet_minutes`) after another window on the same server
+that shares a metric is the same condition coming back — after a
+max-duration split or a flap — so it is recorded but not announced (see
+_continued_from).
 """
 
 from __future__ import annotations
@@ -61,13 +67,35 @@ def _later_timestamp(a: str, b: str) -> str:
     return a if norm_a >= norm_b else b
 
 
+def _earlier_timestamp(a: str, b: str) -> str:
+    """Mirror of _later_timestamp: whichever of two timestamps is earlier,
+    returned in its original format."""
+    return a if a.replace("T", " ") <= b.replace("T", " ") else b
+
+
+# No incident window spans more than this, whatever the config says. Baseline
+# queries rely on it: the windows that contain a moment t all started at or
+# after t minus this, so they are found with a short index range instead of
+# walking every window ever recorded (thousands, kept for a year).
+MAX_WINDOW_MINUTES = 1440
+# SQLite modifier for that lookback, for the queries that exclude incident time.
+WINDOW_LOOKBACK = f"-{MAX_WINDOW_MINUTES} minutes"
+
+
 def _max_duration_minutes() -> int:
     """Cap on total incident duration. Events beyond this start a new incident."""
-    return int(
+    configured = int(
         get_config()
         .get("alerting", {})
         .get("incident_max_duration_minutes", 120)
     )
+    if configured > MAX_WINDOW_MINUTES:
+        logger.warning(
+            "alerting.incident_max_duration_minutes=%d is above the %d-minute limit; using %d",
+            configured, MAX_WINDOW_MINUTES, MAX_WINDOW_MINUTES,
+        )
+        return MAX_WINDOW_MINUTES
+    return configured
 
 
 def _resolve_quiet_minutes() -> int:
@@ -79,18 +107,29 @@ def _resolve_quiet_minutes() -> int:
     )
 
 
+def _continuation_minutes() -> int:
+    """How soon after a window ends a new window on the same metric still
+    counts as the same condition. A max-duration split opens the next window
+    within the gap; a flapping metric returns before the resolve sweep's
+    quiet period has passed."""
+    return max(_gap_minutes(), _resolve_quiet_minutes())
+
+
 def update_windows(server_id: str) -> list[int]:
     """
     Process ungrouped anomaly events for one server.
 
     Returns:
-        IDs of any NEWLY-CREATED incident windows (empty list if all events
-        were attached to existing open incidents). Used by the scheduler to
-        fire Slack notifications only on new incidents.
+        IDs of the NEWLY-CREATED incident windows that are new incidents
+        (empty list if all events were attached to existing open incidents
+        or only opened continuations of a recent window). Used by the
+        scheduler to fire Slack notifications and LLM analyses only on new
+        incidents.
     """
     gap_min = _gap_minutes()
     max_dur_min = _max_duration_minutes()
     new_ids: list[int] = []
+    created_ids: list[int] = []
 
     with get_mon_connection() as conn:
         # Ordered oldest → newest so each event sees any incidents already
@@ -99,7 +138,7 @@ def update_windows(server_id: str) -> list[int]:
             """
             SELECT id, detected_at, metric_name, severity
             FROM anomaly_events
-            WHERE incident_id IS NULL AND server_id = ?
+            WHERE incident_id IS NULL AND +server_id = ?
             ORDER BY detected_at ASC
             """,
             (server_id,),
@@ -109,8 +148,21 @@ def update_windows(server_id: str) -> list[int]:
             incident_id, created = _attach_or_create(
                 conn, server_id, event, gap_min, max_dur_min
             )
-            if created and incident_id not in new_ids:
+            if created and incident_id not in created_ids:
+                created_ids.append(incident_id)
+
+        # Judged after the whole batch so a window's metrics are complete
+        # (one cycle writes several events with the same timestamp).
+        within = _continuation_minutes()
+        for incident_id in created_ids:
+            previous = _continued_from(conn, server_id, incident_id, within)
+            if previous is None:
                 new_ids.append(incident_id)
+            else:
+                logger.info(
+                    "Incident %d on %s continues incident %d (same metric within %d min); "
+                    "no new analysis or notification", incident_id, server_id, previous, within,
+                )
 
     if new_ids:
         _notify_slack(new_ids, server_id)
@@ -128,7 +180,7 @@ def _attach_or_create(
         (incident_id, was_created) — `was_created` is True when a new window
         was created for this event.
     """
-    # Find the most recent open incident that:
+    # Find the nearest open incident that:
     #   - belongs to this server
     #   - is still "open" — status 'detected' (not yet analyzed) OR 'analyzed'
     #     (an LLM analysis already fired for it, e.g. via the scheduler's
@@ -137,26 +189,39 @@ def _attach_or_create(
     #     mark it 'resolved'). Excluding 'analyzed' here would fragment a
     #     single ongoing incident into a new row every cycle it gets
     #     synchronously analyzed — see E1.
-    #   - has end_time within gap_min of our event's detected_at (the event is
-    #     not too far after the last event in the incident)
-    #   - total span start→end is under the max duration cap
+    #   - has [start_time - gap, end_time + gap] containing the event. Both
+    #     sides matter: checking only the end let a backlog event from hours
+    #     before a window's start join it (the old duration test,
+    #     event - start < max, is also true when negative).
+    #   - would still span less than the max duration with the event added
+    # Nearest window first (0 when the event falls inside it), then the most
+    # recent. The start_time lower bound is implied by the duration test
+    # (no window spans more than MAX_WINDOW_MINUTES) and keeps the lookup
+    # on the (server_id, start_time) index.
+    ev = event["detected_at"]
     row = conn.execute(
         """
         SELECT id, start_time, end_time, severity, involved_metrics, event_count
         FROM incident_windows
         WHERE server_id = ?
           AND status IN ('detected', 'analyzed')
+          AND start_time >= strftime('%Y-%m-%dT%H:%M:%f', ?, ?)
           AND datetime(end_time) >= datetime(?, ?)
-          AND (julianday(?) - julianday(start_time)) * 1440.0 < ?
-        ORDER BY end_time DESC
+          AND datetime(start_time) <= datetime(?, ?)
+          AND (MAX(julianday(end_time), julianday(?))
+               - MIN(julianday(start_time), julianday(?))) * 1440.0 < ?
+        ORDER BY MAX(julianday(start_time) - julianday(?),
+                     julianday(?) - julianday(end_time), 0.0) ASC,
+                 end_time DESC
         LIMIT 1
         """,
         (
             server_id,
-            event["detected_at"],
-            f"-{gap_min} minutes",
-            event["detected_at"],
-            max_dur_min,
+            ev, WINDOW_LOOKBACK,
+            ev, f"-{gap_min} minutes",
+            ev, f"+{gap_min} minutes",
+            ev, ev, max_dur_min,
+            ev, ev,
         ),
     ).fetchone()
 
@@ -177,17 +242,22 @@ def _attach_or_create(
         # extend the incident without moving end_time BACKWARDS. Compare in
         # Python and keep whichever of the two is later.
         new_end_time = _later_timestamp(row["end_time"], event["detected_at"])
+        # An event up to gap_min before the window's start joins it too; the
+        # window's bounds must then cover it (baseline exclusion and replay
+        # read [start_time, end_time]).
+        new_start_time = _earlier_timestamp(row["start_time"], event["detected_at"])
 
         conn.execute(
             """
             UPDATE incident_windows
-            SET end_time = ?,
+            SET start_time = ?,
+                end_time = ?,
                 severity = ?,
                 involved_metrics = ?,
                 event_count = event_count + 1
             WHERE id = ?
             """,
-            (new_end_time, new_severity, json.dumps(metrics), row["id"]),
+            (new_start_time, new_end_time, new_severity, json.dumps(metrics), row["id"]),
         )
         incident_id = row["id"]
         created = False
@@ -218,6 +288,53 @@ def _attach_or_create(
     )
 
     return incident_id, created
+
+
+def _continued_from(conn, server_id: str, incident_id: int, within_min: int) -> int | None:
+    """The window `incident_id` continues, or None if it is a new incident.
+
+    A predecessor is another window on the same server, in any status, that
+    started before this one, ended no more than `within_min` before this one
+    started, and shares at least one metric with it. When the predecessor
+    has an analysis, this window is linked to it (status 'analyzed'): that
+    analysis covers the same condition. No schema change: the link is the
+    existing analysis_id column.
+    """
+    new = conn.execute(
+        "SELECT start_time, involved_metrics FROM incident_windows WHERE id = ?",
+        (incident_id,),
+    ).fetchone()
+    if new is None:
+        return None
+    metrics = set(json.loads(new["involved_metrics"]))
+    start = new["start_time"]
+    candidates = conn.execute(
+        """
+        SELECT id, analysis_id, involved_metrics
+        FROM incident_windows
+        WHERE server_id = ? AND id != ?
+          AND start_time >= strftime('%Y-%m-%dT%H:%M:%f', ?, ?)
+          AND julianday(start_time) <= julianday(?)
+          AND julianday(end_time) >= julianday(?, ?)
+        ORDER BY julianday(end_time) DESC, id DESC
+        """,
+        (
+            server_id, incident_id,
+            start, f"-{MAX_WINDOW_MINUTES + within_min} minutes",
+            start,
+            start, f"-{within_min} minutes",
+        ),
+    ).fetchall()
+    for row in candidates:
+        if metrics & set(json.loads(row["involved_metrics"])):
+            if row["analysis_id"] is not None:
+                conn.execute(
+                    "UPDATE incident_windows SET analysis_id = ?, status = 'analyzed' "
+                    "WHERE id = ? AND status = 'detected'",
+                    (row["analysis_id"], incident_id),
+                )
+            return row["id"]
+    return None
 
 
 def get_dominant_metric(incident_id: int) -> str | None:
@@ -315,14 +432,20 @@ def resolve_returned_to_baseline(server_id: str) -> list[int]:
         ).fetchall()
 
         for row in stale:
+            # Two lookups, each on the incident_id index: this incident's own
+            # events, then events not grouped yet. As one OR'd query over
+            # datetime(detected_at) it read every event the server ever had,
+            # once per stale incident, while holding the writer lock.
             newer_event = conn.execute(
                 """
                 SELECT 1 FROM anomaly_events
-                WHERE server_id = ? AND datetime(detected_at) > datetime(?)
-                  AND (incident_id IS NULL OR incident_id = ?)
+                WHERE incident_id = ? AND detected_at > ?
+                UNION ALL
+                SELECT 1 FROM anomaly_events
+                WHERE incident_id IS NULL AND +server_id = ? AND detected_at > ?
                 LIMIT 1
                 """,
-                (server_id, row["end_time"], row["id"]),
+                (row["id"], row["end_time"], server_id, row["end_time"]),
             ).fetchone()
             if newer_event:
                 continue
@@ -343,16 +466,15 @@ def _notify_slack(new_ids: list[int], server_id: str) -> None:
     """
     Fire a Slack message for each newly-created incident window.
 
-    Uses the existing SlackChannel wiring. Guarded on
-    `alerting.channels.slack.enabled` — silently skipped if disabled or
-    webhook is unresolved.
+    Uses the existing SlackChannel wiring. Sent only when both
+    `alerting.enabled` (the master switch, which also gates the alert rules)
+    and `alerting.channels.slack.enabled` are on, and the webhook URL is
+    resolved; otherwise silently skipped. The incident is recorded either way.
     """
-    cfg = (
-        get_config()
-        .get("alerting", {})
-        .get("channels", {})
-        .get("slack", {})
-    )
+    alerting = get_config().get("alerting") or {}
+    if not alerting.get("enabled", False):
+        return
+    cfg = (alerting.get("channels") or {}).get("slack") or {}
     if not cfg.get("enabled"):
         return
     webhook = cfg.get("webhook_url") or ""

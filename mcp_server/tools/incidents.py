@@ -30,10 +30,13 @@ def register(mcp, safety: MCPSafety) -> None:
         limit: int = 20,
     ) -> list[dict]:
         def _impl(status=None, server=None, limit=20):
-            return _list_incidents_impl(status, server, limit)
-        return wrap_tool(safety, "seeql_list_incidents", _impl)(
-            status=status, server=server, limit=limit,
-        )
+            return _list_incidents_impl(
+                status, server, limit, allowed=safety.allowed_or_none(),
+            )
+        return wrap_tool(
+            safety, "seeql_list_incidents", _impl,
+            server_scoped=False, returns_list=True,
+        )(status=status, server=server, limit=limit)
 
     @mcp.tool(
         name="seeql_get_incident",
@@ -46,19 +49,27 @@ def register(mcp, safety: MCPSafety) -> None:
     )
     def get_incident_tool(id: int) -> dict:
         def _impl(id: int):
-            return _get_incident_impl(id)
-        return wrap_tool(safety, "seeql_get_incident", _impl)(id=id)
+            return _get_incident_impl(id, safety=safety)
+        return wrap_tool(
+            safety, "seeql_get_incident", _impl, server_scoped=False,
+        )(id=id)
 
 
 def _list_incidents_impl(
     status: str | None, server: str | None, limit: int,
+    allowed: list[str] | None = None,
 ) -> list[dict]:
+    """Recent incident windows; with no `server`, only those of `allowed`
+    servers when an allowlist is given."""
     from storage.connection import get_mon_reader
     where: list[str] = []
     params: list = []
     if server:
         where.append("server_id = ?")
         params.append(server)
+    elif allowed:
+        where.append(f"server_id IN ({','.join('?' * len(allowed))})")
+        params.extend(allowed)
     if status:
         where.append("status = ?")
         params.append(status)
@@ -84,7 +95,9 @@ def _list_incidents_impl(
     return rows
 
 
-def _get_incident_impl(incident_id: int) -> dict:
+def _get_incident_impl(incident_id: int, safety=None) -> dict:
+    """Incident detail. With `safety`, raises ToolRejected when the
+    incident's server is not in mcp.allowed_servers."""
     from storage.connection import get_mon_reader
     with get_mon_reader() as conn:
         row = conn.execute(
@@ -94,6 +107,8 @@ def _get_incident_impl(incident_id: int) -> dict:
         if row is None:
             return {"error": f"incident {incident_id} not found"}
         window = dict(row)
+        if safety is not None:
+            safety.require_allowed(window.get("server_id"))
         try:
             window["involved_metrics"] = json.loads(window["involved_metrics"] or "[]")
         except (TypeError, ValueError):

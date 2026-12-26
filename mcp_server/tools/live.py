@@ -89,7 +89,7 @@ def register(mcp, safety: MCPSafety) -> None:
     ) -> dict:
         def _impl(schema=schema, table=table, server=server):
             return _with_server_and_args(
-                "get_index_stats", server, {"schema": schema, "table": table},
+                "get_index_stats", server, {"schema_name": schema, "table_name": table},
             )
         return wrap_tool(safety, "seeql_get_index_stats", _impl)(
             schema=schema, table=table, server=server,
@@ -107,7 +107,7 @@ def register(mcp, safety: MCPSafety) -> None:
     ) -> dict:
         def _impl(schema=schema, table=table, server=server):
             return _with_server_and_args(
-                "get_table_status", server, {"schema": schema, "table": table},
+                "get_table_status", server, {"schema_name": schema, "table_name": table},
             )
         return wrap_tool(safety, "seeql_get_table_status", _impl)(
             schema=schema, table=table, server=server,

@@ -4,9 +4,12 @@ SeeQL ships **7 deterministic rules** plus **1 statistical anomaly
 detection rule** = 8 configured. All are individually toggleable,
 tunable, and per-channel routable.
 
-Evaluation runs at the end of every medium loop (default every 5 min).
-Firings land in `alerts` and optionally fan out to Slack, a generic
-webhook, or the log.
+Each rule is evaluated after the loop that collects its data:
+`lock_cascade` after every fast loop (default every 30 s), the other rules
+after every medium loop (default every 5 min). `anomaly_detection` reuses
+the baselines the medium loop's anomaly pipeline just computed, so it adds
+no queries. Firings land in `alert_history` and optionally fan out to
+Slack, a generic webhook, or the log.
 
 ## Rule catalog
 
@@ -45,9 +48,12 @@ threads_running_spike:
 
 ### `query_regression` — warning
 
-**Triggers when:** any query digest's recent avg_time is `threshold` ×
-slower than its 7-day baseline avg_time, with minimum exec count to
-avoid noise on rare queries.
+**Triggers when:** any query digest's average time in the last hour is
+`threshold` × its average over the 7 days before, and at least
+`min_recent_avg_sec` (default 0.01 s). Each average is the window's
+increase in total time divided by its increase in executions, not the
+lifetime average MySQL reports, which barely moves for a query with a
+long history.
 
 ```yaml
 query_regression:
@@ -62,13 +68,15 @@ query_regression:
 
 **Triggers when:** schema snapshot detects a change in any table —
 column added/removed, index added/removed, type changed. Stored in
-`ddl_changes` with before/after DDL.
+`ddl_changes` with before/after DDL. Each change is alerted once: the
+rule only reports changes newer than the newest one it already alerted
+(kept in `alert_history`, so a restart does not repeat them).
 
 ```yaml
 ddl_change:
   enabled: true
   severity: info
-  cooldown_minutes: 0                 # Every DDL is notable
+  cooldown_minutes: 0                 # Every DDL is notable; each alerts once
   channels: [slack, log]
 ```
 
@@ -137,19 +145,29 @@ calendar week contributes just one instance of any given weekday, so a
 genuinely representative same-hour baseline needs several weeks of data to
 accumulate — up to the full 28-day window. To reach a usable sample count
 sooner, the same-hour query matches a **±1-hour band** (the current UTC
-hour and its two neighbours) rather than an exact hour, tripling the rows
-that qualify for each matching weekday. `min_samples` ranges from 3 to 5
+hour and its two neighbours; around midnight that crosses into the
+adjacent day) rather than an exact hour, tripling the rows that qualify
+for each matching weekday. `min_samples` ranges from 3 to 5
 depending on the metric (3 for most; `threads_connected`,
 `memory_utilization`, and `buffer_pool_hit_ratio` require 5) — until the
 preferred window holds at least that many samples, `compute_baseline()`
-falls back to the all-data baseline (every sample older than 10 minutes),
-so anomaly detection works from early on but off a coarser, non-seasonal
-band. In practice, sensitivity ramps up over roughly
+falls back to the all-data baseline (every sample of the last 28 days older
+than 10 minutes), so anomaly detection works from early on but off a
+coarser, non-seasonal band. In practice, sensitivity ramps up over roughly
 the first few weeks as same-weekday history builds and detection shifts
 onto the tighter weekly-seasonal baseline. (Metrics configured without a
 weekly pattern — e.g. `threads_connected`, `memory_utilization` — use a
 rolling 24-hour baseline as their primary window instead, with the same
 all-data fallback.)
+
+**Incident time in the baseline.** Samples inside a recorded incident
+window are left out of a baseline, so an ongoing incident does not raise
+the bar it is measured against. When incident windows cover more than half
+of a baseline's window, every sample is kept instead: incidents that
+frequent are what those hours normally look like, and leaving them out
+would keep only the quiet minority, a stddev that shrinks with each new
+incident until ordinary values read as anomalies. The all-data fallback
+follows the same rule.
 
 Tracked metrics (from `alerting/anomaly.py`):
 
@@ -176,6 +194,14 @@ slack:
 
 Messages use block-kit formatting with severity-coloured sidebars. New
 incidents get their own Slack message; incident extensions do not.
+Incident messages, like rule alerts, are sent only while `alerting.enabled`
+is `true`.
+
+Webhook investigations (see [api.md](api.md#investigations)) send one
+message per investigation when it completes, whether that is after triage,
+after the LLM phase, or when Phase 3 sampling ends (the problem cleared or
+the time cap was reached). It goes to every enabled channel, again only
+while `alerting.enabled` is `true`. Aborted investigations send nothing.
 
 ### Generic webhook
 
@@ -217,6 +243,15 @@ same server within the window. Multi-server deployments track
 cooldowns per `(rule, server_id)`, so one server's alert storm doesn't
 silence another server.
 
+The cooldown starts whenever a rule fires, whether or not a channel
+delivered it, so a persisting condition is recorded once per cooldown
+(one `alert_history` row, one log line) even with Slack disabled. If
+Slack or the webhook fails, the same alert is re-sent to that channel
+after 1, 2, 4, 8 and 16 minutes, without firing the rule again; a
+successful retry marks the stored alert delivered. Retries are kept in
+memory, so after a restart a rule whose last alert was never delivered
+may fire once more.
+
 ## Testing
 
 ```bash
@@ -237,4 +272,6 @@ alerting:
 ```
 
 Collectors, anomaly detection, and incident windowing continue running
-— only the rule-firing / channel-fanout layer is skipped.
+— only the rule-firing / channel-fanout layer is skipped, including the
+Slack message for a new incident (the incident is still recorded) and the
+message for a completed investigation (the investigation still runs).
