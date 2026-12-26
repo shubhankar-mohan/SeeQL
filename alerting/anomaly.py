@@ -222,6 +222,16 @@ CROSS JOIN (
 # Metric definitions
 # ---------------------------------------------------------------------------
 
+# lock_frequency counts lock-wait rows per bucket of this many minutes. The
+# current value and the baseline must use the same bucket: the current count
+# used to cover 5 minutes while the baseline averaged whole hours, so the
+# threshold sat ~12x above anything the current value could reach.
+_LOCK_BUCKET_MINUTES = 5
+_LOCK_BUCKET = (
+    "strftime('%Y-%m-%d %H', snapshot_time), "
+    f"CAST(strftime('%M', snapshot_time) AS INTEGER) / {_LOCK_BUCKET_MINUTES}"
+)
+
 #
 # METRIC_CONFIGS — every query includes `AND server_id = ?` so a multi-server
 # deployment computes independent baselines per server. The `extra_where`
@@ -327,16 +337,18 @@ METRIC_CONFIGS = {
         "extra_where": "AND server_id = ?",
         "current_query": """
             SELECT COUNT(*) as val FROM lock_wait_snapshots
-            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-5 minutes')
+            WHERE snapshot_time >= strftime('%Y-%m-%dT%H:%M:%f', 'now', '-""" + str(_LOCK_BUCKET_MINUTES) + """ minutes')
               AND server_id = ?
         """,
         # P1c-2: baseline_type=="custom" bypasses the _BASELINE_* templates
         # (and their _EXCLUDE_INCIDENTS splice) entirely -- _query_baseline
         # runs this string verbatim. The exclusion has to be hand-rolled
         # here, at the level that actually selects raw lock_wait_snapshots
-        # ROWS (before GROUP BY collapses them into per-hour counts), so an
-        # hour fully consumed by an incident just vanishes from the
-        # GROUP BY result instead of contributing an inflated count. Same
+        # ROWS (before GROUP BY collapses them into per-bucket counts), so a
+        # bucket fully consumed by an incident just vanishes from the
+        # GROUP BY result instead of contributing an inflated count. Buckets
+        # with no lock waits produce no row, so the mean is over buckets that
+        # had at least one (the conservative side for a high-only metric). Same
         # REPLACE-wrapped BETWEEN correlation as _EXCLUDE_INCIDENTS, but
         # correlating on the bare table name (no alias here) instead of a
         # `{table}` template placeholder, and with no new `?` -- server_id
@@ -363,7 +375,7 @@ METRIC_CONFIGS = {
                         AND lock_wait_snapshots.snapshot_time
                             BETWEEN iw.start_time AND iw.end_time
                   )
-                GROUP BY strftime('%Y-%m-%d %H', snapshot_time)
+                GROUP BY """ + _LOCK_BUCKET + """
             ) sub
             CROSS JOIN (
                 SELECT AVG(val) as avg_val FROM (
@@ -380,7 +392,7 @@ METRIC_CONFIGS = {
                             AND lock_wait_snapshots.snapshot_time
                                 BETWEEN iw.start_time AND iw.end_time
                       )
-                    GROUP BY strftime('%Y-%m-%d %H', snapshot_time)
+                    GROUP BY """ + _LOCK_BUCKET + """
                 )
             ) avg_sub
         """,
@@ -388,7 +400,7 @@ METRIC_CONFIGS = {
         "high_z": 2.5,
         "low_z": None,
         "min_samples": 3,
-        "description": "Lock waits per interval",
+        "description": "Lock waits per 5 minutes",
     },
     # IMPORTANT: buffer_pool_hit_ratio deliberately bypasses the stale
     # buffer_pool_snapshots.hit_ratio column (see Phase 0.5 / audit finding #4).

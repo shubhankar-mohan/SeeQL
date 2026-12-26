@@ -372,20 +372,19 @@ class TestCustomBaselineIncidentExclusion:
     protect -- poisoned its own baseline forever."""
 
     def test_lock_frequency_baseline_excludes_incident_windows(self, tmp_path, test_config):
-        """3 clean hour-buckets (2 lock waits/hour) and 3 incident
-        hour-buckets (20 lock waits/hour, entirely inside a stored
+        """3 clean 5-minute buckets (2 lock waits each) and 3 incident
+        hours (20 lock waits each, entirely inside a stored
         incident_windows row -- a simulated ongoing lock cascade) are
         seeded into lock_wait_snapshots over the last ~33 hours.
 
-        lock_frequency's baseline_query counts rows per hour
-        (GROUP BY strftime('%Y-%m-%d %H', snapshot_time)) and then
-        averages those per-hour counts. Without exclusion, the mean is
-        dragged up to (2+2+2+20+20+20)/6 = 11.0. With exclusion, the
-        incident buckets' raw rows are filtered out of the per-hour
-        COUNT(*) before GROUP BY even runs, so those hours vanish from the
-        result entirely and the mean reflects only the 3 clean buckets
-        (~2.0), same shape as the SAME_HOUR_DOW/24H exclusion proven in
-        TestIncidentExclusionAndVarianceFloor above."""
+        lock_frequency's baseline_query counts rows per 5-minute bucket and
+        then averages those counts. Without exclusion, the incident rows
+        add their own (larger) buckets and drag the mean up. With
+        exclusion, the incident buckets' raw rows are filtered out of the
+        per-bucket COUNT(*) before GROUP BY even runs, so those buckets
+        vanish from the result entirely and the mean reflects only the 3
+        clean buckets (~2.0), same shape as the SAME_HOUR_DOW/24H exclusion
+        proven in TestIncidentExclusionAndVarianceFloor above."""
         from alerting.anomaly import compute_baseline, METRIC_CONFIGS
 
         db_path = tmp_path / "lock_freq_exclusion.db"
@@ -407,7 +406,7 @@ class TestCustomBaselineIncidentExclusion:
             # hour boundaries.
             return now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=hours_ago)
 
-        # 3 clean hour-buckets, comfortably inside the 7-day/30-minute
+        # 3 clean 5-minute buckets, comfortably inside the 7-day/30-minute
         # window, each with exactly 2 lock_wait_snapshots rows -> val=2.
         for hours_ago in (10, 15, 20):
             anchor = hour_anchor(hours_ago)
@@ -415,11 +414,11 @@ class TestCustomBaselineIncidentExclusion:
                 conn.execute(
                     "INSERT INTO lock_wait_snapshots (snapshot_time, server_id, wait_seconds) "
                     "VALUES (?, 'default', 12)",
-                    (fmt(anchor + timedelta(minutes=5 * i)),),
+                    (fmt(anchor + timedelta(minutes=i)),),
                 )
 
-        # 3 incident hour-buckets (30/31/32 hours ago), each with 20 rows
-        # -> val=20 per bucket pre-fix. One incident_windows row spans all
+        # 3 incident hours (30/31/32 hours ago), each with 20 rows spread
+        # over ~28 minutes -> several inflated buckets pre-fix. One incident_windows row spans all
         # three consecutive hours [-32h, -28h] so every row in each bucket
         # falls inside it; the clean buckets (10/15/20h ago) are well
         # outside this range.
@@ -447,14 +446,14 @@ class TestCustomBaselineIncidentExclusion:
         b = compute_baseline("lock_frequency", METRIC_CONFIGS["lock_frequency"])
         assert b is not None
         assert b.sample_count == 3, (
-            f"expected exactly the 3 non-incident hour-buckets, got "
+            f"expected exactly the 3 non-incident buckets, got "
             f"{b.sample_count} (incident-window rows were not excluded from "
             f"lock_frequency's custom baseline_query)"
         )
         assert abs(b.mean - 2.0) < 0.01, (
             f"baseline mean {b.mean} should reflect only the 3 clean "
-            f"hour-buckets (~2.0); a broken exclusion pulls it toward the "
-            f"inflated incident buckets (mean would be ~11.0)"
+            f"buckets (~2.0); a broken exclusion pulls it toward the "
+            f"inflated incident buckets"
         )
 
 
@@ -527,3 +526,58 @@ class TestRelativeStddevFloor:
         found = self._by_metric()
         assert found["qps"].severity == "critical"
         assert found["threads_connected"].severity == "critical"
+
+
+class TestLockFrequencyBucketsMatch:
+    """lock_frequency's current value counts lock waits in the last 5
+    minutes, but its baseline averaged counts per HOUR, so the current value
+    was compared against a mean ~12x its own unit and could never fire. Both
+    sides must count the same 5-minute bucket."""
+
+    def _seed(self, tmp_path, test_config, current_count):
+        db_path = tmp_path / "lock_buckets.db"
+        test_config["monitoring_db"]["path"] = str(db_path)
+        config_module._config = test_config
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(SCHEMA_SQL_PATH.read_text())
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        def fmt(dt):
+            return dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+        # 20 busy hours, 2..21 hours ago: every 5-minute bucket holds 2 or 4
+        # lock-wait rows (36 per hour, 3 per 5 minutes on average).
+        top = now.replace(minute=0, second=0, microsecond=0)
+        for hours_ago in range(2, 22):
+            for bucket in range(12):
+                start = top - timedelta(hours=hours_ago) + timedelta(minutes=5 * bucket)
+                for i in range(2 if bucket % 2 else 4):
+                    conn.execute(
+                        "INSERT INTO lock_wait_snapshots (snapshot_time, server_id, wait_seconds) "
+                        "VALUES (?, 'default', 5)",
+                        (fmt(start + timedelta(seconds=30 * i)),),
+                    )
+        for i in range(current_count):
+            conn.execute(
+                "INSERT INTO lock_wait_snapshots (snapshot_time, server_id, wait_seconds) "
+                "VALUES (?, 'default', 5)",
+                (fmt(now - timedelta(seconds=5 + 9 * i)),),
+            )
+        conn.commit()
+        conn.close()
+        reset_connections()
+
+    def test_baseline_is_per_five_minutes(self, tmp_path, test_config):
+        from alerting.anomaly import compute_baseline, METRIC_CONFIGS
+        self._seed(tmp_path, test_config, current_count=3)
+        b = compute_baseline("lock_frequency", METRIC_CONFIGS["lock_frequency"])
+        assert b is not None
+        assert abs(b.mean - 3.0) < 0.01, f"baseline mean {b.mean} is not a 5-minute count"
+        assert b.sample_count == 20 * 12
+
+    def test_ten_times_normal_lock_rate_fires(self, tmp_path, test_config):
+        from alerting.anomaly import detect_anomalies
+        self._seed(tmp_path, test_config, current_count=30)
+        found = {a.metric: a for a in detect_anomalies()}
+        assert "lock_frequency" in found, "30 lock waits in 5 min vs a normal 3 did not fire"
+        assert found["lock_frequency"].severity == "critical"
