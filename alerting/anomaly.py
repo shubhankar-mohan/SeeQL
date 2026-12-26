@@ -163,15 +163,17 @@ def _iso_ms(dt: datetime) -> str:
 
 
 def _same_hour_ranges(now: datetime) -> list[tuple[str, str]]:
-    """[lo, hi) timestamp ranges of the same-hour baseline: on today's weekday
-    in each of the last five weeks, the current UTC hour and the hours either
-    side of it, clipped to the last 28 days and to 10 minutes ago.
+    """[lo, hi) timestamp ranges of the same-hour baseline: in each of the
+    last five weeks, the three hours around this time of the week (the
+    current UTC hour and its neighbours), clipped to the last 28 days and to
+    10 minutes ago.
 
     P1c-10: an exact-hour match over a 28-day same-weekday window yields only
     ~4 samples (one per matching weekday) -- too thin for a stable stddev. A
-    +/-1-hour band roughly triples that to ~12. The band wraps the hour but
-    stays on the same weekday (at 00:xx it is 00, 01 and 23 of that day), as
-    the old strftime('%w'/'%H') filter did.
+    +/-1-hour band roughly triples that to ~12. At 00:xx the band starts at
+    23:00 the day before. (The strftime('%w'/'%H') filter this replaced
+    wrapped the hour but kept the weekday, taking 23:00 at the END of the
+    same day instead.)
 
     Each range is read off the (server_id, time) index. Testing strftime of
     every row instead walked all 28 days to keep 15 hours of them. Bounds are
@@ -183,20 +185,14 @@ def _same_hour_ranges(now: datetime) -> list[tuple[str, str]]:
     """
     lower = _iso_ms(now - timedelta(days=28))
     upper = _iso_ms(now - timedelta(minutes=10))
-    hours = sorted({(now.hour + d) % 24 for d in (-1, 0, 1)})
+    band_start = now.replace(minute=0, second=0, microsecond=0) - timedelta(hours=1)
     ranges: list[tuple[str, str]] = []
     for week in range(5):
-        day = (now - timedelta(days=7 * week)).replace(hour=0, minute=0, second=0,
-                                                         microsecond=0)
-        for h in hours:
-            lo = max((day + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S"), lower)
-            hi = min((day + timedelta(hours=h + 1)).strftime("%Y-%m-%dT%H:%M:%S"), upper)
-            if lo >= hi:
-                continue
-            if ranges and ranges[-1][1] == lo:
-                ranges[-1] = (ranges[-1][0], hi)
-            else:
-                ranges.append((lo, hi))
+        start = band_start - timedelta(days=7 * week)
+        lo = max(start.strftime("%Y-%m-%dT%H:%M:%S"), lower)
+        hi = min((start + timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%S"), upper)
+        if lo < hi:
+            ranges.append((lo, hi))
     return ranges
 
 

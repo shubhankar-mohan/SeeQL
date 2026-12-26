@@ -138,7 +138,9 @@ def _pin_clock(monkeypatch, now):
     monkeypatch.setattr(anomaly, "_utcnow", lambda: now)
 
 
-@pytest.mark.parametrize("hour", range(24))
+# At 00:xx and 23:xx the old query wrapped the hour but not the weekday (see
+# test_band_around_midnight_is_the_neighbouring_hours); every other hour must match.
+@pytest.mark.parametrize("hour", range(1, 23))
 def test_same_rows_and_same_baseline_as_the_old_query(history, monkeypatch, hour):
     now = DAY + timedelta(hours=hour, minutes=37, seconds=12, milliseconds=345)
     conn = _REAL_CONNECT(str(history))
@@ -153,6 +155,30 @@ def test_same_rows_and_same_baseline_as_the_old_query(history, monkeypatch, hour
     assert new.sample_count == old["cnt"]
     assert new.mean == pytest.approx(old["mean"], rel=1e-12)
     assert new.stddev == pytest.approx(old["stddev"], rel=1e-9)
+
+
+@pytest.mark.parametrize("hour, inside, outside", [
+    # 00:37 on a Wednesday: 23:00-24:00 on Tuesday is a neighbour, not
+    # Wednesday 23:00, almost a day away.
+    (0, timedelta(minutes=-30), timedelta(hours=23, minutes=30)),
+    # 23:37: Thursday 00:xx is the neighbour, not Wednesday 00:xx.
+    (23, timedelta(hours=24, minutes=30), timedelta(minutes=30)),
+])
+def test_band_around_midnight_is_the_neighbouring_hours(hour, inside, outside):
+    """The +/-1 hour band is the three hours around this time of the week.
+    The old strftime('%w'/'%H') filter wrapped the hour but kept the
+    weekday, so at 00:xx it took 23:00 at the END of the same weekday."""
+    now = DAY + timedelta(hours=hour, minutes=37)
+    ranges = anomaly._same_hour_ranges(now)
+    week_ago = DAY - timedelta(days=7)
+
+    def covered(dt):
+        ts = dt.strftime("%Y-%m-%dT%H:%M:%S")
+        return any(lo <= ts < hi for lo, hi in ranges)
+
+    assert covered(week_ago + inside)
+    assert not covered(week_ago + outside)
+    assert len(ranges) == 5 and all(lo < hi for lo, hi in ranges)
 
 
 def test_rows_on_an_hour_boundary_are_kept_as_before(history, monkeypatch):

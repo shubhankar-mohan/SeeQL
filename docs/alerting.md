@@ -142,8 +142,9 @@ calendar week contributes just one instance of any given weekday, so a
 genuinely representative same-hour baseline needs several weeks of data to
 accumulate — up to the full 28-day window. To reach a usable sample count
 sooner, the same-hour query matches a **±1-hour band** (the current UTC
-hour and its two neighbours) rather than an exact hour, tripling the rows
-that qualify for each matching weekday. `min_samples` ranges from 3 to 5
+hour and its two neighbours; around midnight that crosses into the
+adjacent day) rather than an exact hour, tripling the rows that qualify
+for each matching weekday. `min_samples` ranges from 3 to 5
 depending on the metric (3 for most; `threads_connected`,
 `memory_utilization`, and `buffer_pool_hit_ratio` require 5) — until the
 preferred window holds at least that many samples, `compute_baseline()`
