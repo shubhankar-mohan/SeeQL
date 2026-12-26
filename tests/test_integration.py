@@ -56,6 +56,7 @@ ALL_TABLES = [
     "investigations",
     "investigation_samples",
     "investigation_findings",
+    "seeql_state",
 ]
 
 
@@ -78,8 +79,9 @@ class TestSchemaValidation:
         )
         count = cursor.fetchone()["c"]
         # 24 base tables + anomaly_events + incident_windows
-        # + inbound_alerts + investigations + investigation_samples + investigation_findings = 30
-        assert count == 30
+        # + inbound_alerts + investigations + investigation_samples + investigation_findings
+        # + seeql_state = 31
+        assert count == 31
 
 
 class TestFullCycleIntegration:

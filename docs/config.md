@@ -159,18 +159,18 @@ each table's newest row from the last two heartbeats, and the newest index
 list. A larger heartbeat stores less; table sizes in the dashboard can then be
 that much older when they moved by less than the thresholds.
 
-The schema-snapshot collector (DDL fingerprinting) orders every table it
-finds by `UPDATE_TIME` descending (tables with no `UPDATE_TIME` sort last)
-and fingerprints/sizes at most `max_tables_per_cycle` of them per cycle.
-This bounds the per-cycle cost of the fingerprint queries on schemas with
-many thousands of tables. Deferred tables are **logged** (a `WARNING` with
-the deferred count) rather than silently dropped, and are picked up on a
-later cycle as more-recently-changed tables clear the front of the queue.
-Only above the cap: the hash cache only retains tables actually processed
-that cycle, so a DDL change on a table while it sits deferred may be
-recorded as a fresh snapshot rather than an old→new `ddl_changes` diff the
-next time that table is processed. Schemas at or under the cap are
-completely unaffected — same queries as always.
+Above `max_tables_per_cycle` tables, the schema-snapshot collector (DDL
+fingerprinting) checks that many tables per cycle, taken round-robin in
+(schema, table) order from where the last cycle stopped. The position is
+kept in the monitoring DB (`seeql_state`), so a restart continues instead of
+starting over, and every table is checked within
+`ceil(tables / max_tables_per_cycle)` cycles: a DDL change is detected, as
+an old→new `ddl_changes` diff, at most that many cycles late. The
+unused-index query is limited to the same kind of slice and merged into the
+stored list. `sys.schema_redundant_indexes` can't be limited to some
+tables, so above the cap it runs once per rotation. This bounds the
+per-cycle cost on schemas with many thousands of tables. Schemas at or
+under the cap run the same unlimited queries every cycle.
 
 ## Retention
 

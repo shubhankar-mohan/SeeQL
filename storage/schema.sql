@@ -666,3 +666,14 @@ CREATE TABLE IF NOT EXISTS investigation_findings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_if_inv_phase ON investigation_findings(investigation_id, phase);
+
+
+-- ---------------------------------------------------------------------------
+-- 31. Small persisted state, by key: when retention last completed, where
+--     the slow loop's table rotation stands, ...
+-- ---------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS seeql_state (
+    key             TEXT PRIMARY KEY,
+    value           TEXT NOT NULL,
+    updated_at      TEXT NOT NULL
+);

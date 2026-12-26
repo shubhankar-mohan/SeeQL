@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING
 
 from collectors.base import BaseCollector
 from collectors import queries
+from collectors.rotation import (
+    TableRotation, max_tables_per_cycle, table_filter_clause as _table_filter_clause,
+)
 from config import get_config, get_excluded_schemas_sql
 from storage.connection import get_mon_reader
 from storage import writer
@@ -28,8 +31,6 @@ if TYPE_CHECKING:
     from config.server_context import ServerContext
 
 logger = logging.getLogger(__name__)
-
-DEFAULT_MAX_TABLES_PER_CYCLE = 2000
 
 # A table's CREATE TABLE is stored when it changes, when it first appears,
 # and otherwise once per _DDL_REFRESH, so a detected change can always diff
@@ -66,54 +67,6 @@ def _size_moved(prev_mb: float | None, cur_mb: float, pct: float, min_mb: float)
     return abs(cur_mb - prev_mb) >= max(min_mb, prev_mb * pct / 100.0) and cur_mb != prev_mb
 
 
-def _cap_tables_by_recency(
-    rows: list[dict], max_tables: int
-) -> tuple[list[tuple[str, str]], int]:
-    """Order discovered tables by UPDATE_TIME DESC with NULLS LAST, and cap
-    to at most `max_tables` (P1b-7 large-schema guardrail).
-
-    NULLS LAST: a table with no UPDATE_TIME (MEMORY tables, or any storage
-    engine/case that doesn't track it) sorts after every timestamped table
-    instead of winning "most recently changed" purely by missing data.
-
-    Splitting into two lists + concatenating avoids trying to encode both a
-    descending sort (recent first) AND an ascending "is-it-null" sort in a
-    single tuple key/reverse flag, which conflict; it's also agnostic to
-    whether update_time is a real datetime (production) or an
-    ISO-formatted string (test fixtures) — both support plain `<`/`>`.
-
-    Returns (selected_keys, deferred_count): `selected_keys` is the ordered,
-    capped list of (table_schema, table_name); `deferred_count` is how many
-    discovered tables did NOT make the cut this cycle.
-    """
-    with_ts = [r for r in rows if r.get("update_time") is not None]
-    without_ts = [r for r in rows if r.get("update_time") is None]
-    with_ts.sort(key=lambda r: r["update_time"], reverse=True)
-    ordered = with_ts + without_ts
-
-    selected = ordered[:max_tables]
-    deferred_count = max(0, len(ordered) - max_tables)
-    selected_keys = [(r["table_schema"], r["table_name"]) for r in selected]
-    return selected_keys, deferred_count
-
-
-def _table_filter_clause(selected_keys: list[tuple[str, str]]) -> tuple[str, list]:
-    """Build a parameterized `(TABLE_SCHEMA, TABLE_NAME) IN (...)` clause
-    restricting a query to an explicit table subset, plus its flat param
-    list (schema, table, schema, table, ...).
-
-    Returns `("", [])` for an empty subset — the common case where the
-    schema is under the cap and no restriction is needed at all — so the
-    caller can render `{table_filter}` as a no-op blank line and leave the
-    query byte-for-byte what it was before this guardrail existed.
-    """
-    if not selected_keys:
-        return "", []
-    placeholders = ", ".join(["(%s, %s)"] * len(selected_keys))
-    params = [value for pair in selected_keys for value in pair]
-    return f"AND (TABLE_SCHEMA, TABLE_NAME) IN ({placeholders})", params
-
-
 def _run_filtered_query(cursor, template: str, excluded: str, table_filter: str, params: list):
     """Render `template` with the excluded-schemas + table-filter clauses
     and execute it, passing `params` only when the filter is non-empty —
@@ -134,10 +87,11 @@ class SchemaSnapshotCollector(BaseCollector):
     Workflow:
         1. Load each table's last stored row from the monitoring DB (first
            run only, per server).
-        2. Discover the full table population and cap it to at most
-           `slow_loop.max_tables_per_cycle` tables, ordered by UPDATE_TIME
-           DESC / NULLS LAST (P1b-7 — large-schema guardrail; deferred
-           tables are logged, never silently dropped).
+        2. Discover the full table population. Above
+           `slow_loop.max_tables_per_cycle` tables, check that many this
+           cycle, round-robin from where the last cycle stopped (see
+           collectors/rotation.py), so each table is checked within
+           ceil(N / cap) cycles.
         3. Compute MD5 hash of column + index definitions per selected table.
         4. Compare with previous hashes.
         5. If changed → capture full SHOW CREATE TABLE and log the change,
@@ -162,6 +116,11 @@ class SchemaSnapshotCollector(BaseCollector):
         self._initialized: set[str] = set()
         # server_id → {(schema, table): when its CREATE TABLE was last stored}
         self._ddl_stored_at: dict[str, dict[tuple[str, str], datetime]] = {}
+        self._rotation = TableRotation("schema_snapshot")
+        # server_id → tables found on the first cycle when nothing was stored
+        # yet. Above the cap they are fingerprinted over several cycles; they
+        # are not "new tables" when their turn comes.
+        self._first_seen: dict[str, set[tuple[str, str]]] = {}
 
     @property
     def name(self) -> str:
@@ -171,7 +130,7 @@ class SchemaSnapshotCollector(BaseCollector):
         excluded = get_excluded_schemas_sql()
         sid = ctx.server_id
         slow_cfg = get_config().get("slow_loop", {}) or {}
-        max_tables = slow_cfg.get("max_tables_per_cycle", DEFAULT_MAX_TABLES_PER_CYCLE)
+        max_tables = max_tables_per_cycle(slow_cfg)
         heartbeat = snapshot_heartbeat()
         size_pct = _float_setting(slow_cfg, "size_change_pct", DEFAULT_SIZE_CHANGE_PCT)
         size_min_mb = _float_setting(slow_cfg, "size_change_min_mb", DEFAULT_SIZE_CHANGE_MIN_MB)
@@ -207,19 +166,21 @@ class SchemaSnapshotCollector(BaseCollector):
             cursor.execute(queries.TABLE_DISCOVERY.format(excluded_schemas=excluded))
             discovered = cursor.fetchall()
             existing = {(r["table_schema"], r["table_name"]) for r in discovered}
-            selected_keys, deferred_count = _cap_tables_by_recency(discovered, max_tables)
-            if deferred_count:
-                logger.warning(
-                    f"slow_loop[{sid}]: {len(discovered)} tables found, processing "
+            if sid not in self._first_seen:
+                self._first_seen[sid] = set() if prev_hashes else set(existing)
+            first_seen = self._first_seen[sid]
+            selected_keys, rotation_position = self._rotation.select(sid, existing, max_tables)
+            if selected_keys is not None:
+                logger.info(
+                    f"slow_loop[{sid}]: {len(existing)} tables found, checking "
                     f"{len(selected_keys)} this cycle (slow_loop.max_tables_per_cycle="
-                    f"{max_tables}), deferring {deferred_count} to a later cycle"
+                    f"{max_tables}), from `{selected_keys[0][0]}`.`{selected_keys[0][1]}`; "
+                    f"the other {len(existing) - len(selected_keys)} on the next cycles"
                 )
             # Only restrict the queries below when capping actually happened —
             # the common case (schema at or under the cap) runs the exact same
             # SQL as before this guardrail existed.
-            table_filter, table_filter_params = _table_filter_clause(
-                selected_keys if deferred_count else []
-            )
+            table_filter, table_filter_params = _table_filter_clause(selected_keys or [])
 
             # 1. Schema fingerprints
             schema_fps = {
@@ -313,7 +274,7 @@ class SchemaSnapshotCollector(BaseCollector):
                         )
 
                 # New table (not in previous snapshot)
-                elif prev_hashes:
+                elif prev_hashes and key not in first_seen:
                     ddl = self._get_create_table(conn, schema, table)
                     snapshot_row["create_stmt"] = ddl
                     fetched = True
@@ -407,12 +368,17 @@ class SchemaSnapshotCollector(BaseCollector):
                 for r in snapshot_rows if r.get("create_stmt")
             },
             "sid": sid,
+            "rotation_position": rotation_position,
+            "dropped": dropped,
         }
 
     def store(self, data: dict) -> None:
         # Single transaction for both tables (P1b-6) — see
         # storage.writer.write_schema_and_changes for why.
         writer.write_schema_and_changes(data["snapshots"], data["changes"])
+        self._rotation.advance(data["sid"], data.get("rotation_position"))
+        # A dropped table that comes back is a new table.
+        self._first_seen.get(data["sid"], set()).difference_update(data.get("dropped", ()))
         # Only advance the cache after the write above returns successfully
         # — if it raised, this line never runs and self._previous_hashes
         # stays at its pre-store value, so the next collect() re-detects

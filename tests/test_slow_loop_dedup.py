@@ -56,6 +56,7 @@ class FakeMySQL:
              "sql_drop_index": f"ALTER TABLE `shop`.`t{i:02d}` DROP INDEX `idx_a`"}
             for i in range(0, n_tables, 5)
         ]
+        self.update_time = {}                                  # (schema, table) -> value
         self.show_create_calls = []
         self.executed = []
 
@@ -116,7 +117,8 @@ class _FakeCursor:
                 for (s, t), v in tables.items()
             ]
         elif "information_schema.TABLES" in sql:
-            self.result = [{"table_schema": s, "table_name": t, "update_time": None}
+            self.result = [{"table_schema": s, "table_name": t,
+                            "update_time": db.update_time.get((s, t))}
                            for (s, t) in db.tables]
         else:
             self.result = []
