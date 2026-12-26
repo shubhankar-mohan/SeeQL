@@ -95,9 +95,7 @@ class TestNullDataResilience:
         conn.close()
         # Make seeded rows + the synthesized 'default' server visible.
         import api.query_helpers as qh
-        if qh._reader_conn is not None:
-            qh._reader_conn.close()
-            qh._reader_conn = None
+        qh.reset_reader()
         import config.server_registry as sr
         sr._registry = None
 
@@ -209,9 +207,7 @@ class TestIncidentsEndpoint:
 
         # Reset any cached reader connection so we pick up the seeded row.
         import api.query_helpers as qh
-        if qh._reader_conn is not None:
-            qh._reader_conn.close()
-            qh._reader_conn = None
+        qh.reset_reader()
 
         resp = api_client.get("/api/v1/incidents/recent?limit=5")
         assert resp.status_code == 200
@@ -274,9 +270,7 @@ class TestSchemasEndpoint:
 
         # Reset cached reader so the new rows are visible
         import api.query_helpers as qh
-        if qh._reader_conn is not None:
-            qh._reader_conn.close()
-            qh._reader_conn = None
+        qh.reset_reader()
 
         resp = api_client.get("/api/v1/schemas")
         body = resp.json()

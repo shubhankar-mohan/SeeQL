@@ -2,6 +2,7 @@
 
 import sqlite3
 import logging
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from config import get_mon_db_config
@@ -17,33 +18,38 @@ RANGE_MAP = {
     "30d": timedelta(days=30),
 }
 
-# Module-level shared read connection (separate from the writer)
-_reader_conn: sqlite3.Connection | None = None
+# One read-only connection per thread (separate from the writer). FastAPI runs
+# sync routes on a thread pool; a single connection shared by every request
+# made concurrent requests corrupt each other's statements ("bad parameter or
+# other API misuse") and queue behind each other. The pool's idle threads exit
+# after a few seconds, which closes their connections, so the number open
+# follows the number of requests actually running.
+_local = threading.local()
+_generation = 0
+
+
+def reset_reader() -> None:
+    """Make every thread open a fresh reader on its next query (tests)."""
+    global _generation
+    _generation += 1
 
 
 def _get_reader() -> sqlite3.Connection:
-    """Get or create a shared read-only SQLite connection for dashboard queries."""
-    global _reader_conn
-    if _reader_conn is not None:
-        try:
-            _reader_conn.execute("SELECT 1")
-            return _reader_conn
-        except Exception:
-            _reader_conn = None
+    """This thread's read-only SQLite connection for dashboard queries."""
+    db_path = str(Path(get_mon_db_config()["path"]))
+    key = (db_path, _generation)
+    conn = getattr(_local, "conn", None)
+    if conn is not None and _local.key == key:
+        return conn
+    if conn is not None:
+        conn.close()
 
-    config = get_mon_db_config()
-    db_path = Path(config["path"])
-
-    conn = sqlite3.connect(
-        str(db_path),
-        check_same_thread=False,
-        timeout=5.0,
-    )
+    conn = sqlite3.connect(db_path, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = ON")
     conn.execute("PRAGMA cache_size = -16000")  # 16MB read cache
-    _reader_conn = conn
-    return _reader_conn
+    _local.conn, _local.key = conn, key
+    return conn
 
 
 def parse_time_range(

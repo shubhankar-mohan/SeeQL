@@ -101,7 +101,7 @@ def demo_db(tmp_path, monkeypatch):
     }
     import api.query_helpers as qh
     import config.server_registry as sr
-    monkeypatch.setattr(qh, "_reader_conn", None)
+    qh.reset_reader()
     monkeypatch.setattr(sr, "_registry", None)
     reset_connections()
 
