@@ -504,6 +504,12 @@ _MIN_ABS_DELTA = {
     "threads_connected": 20,
     "qps": 50,
 }
+# Relative stddev floor, as a fraction of the baseline mean, for the
+# unbounded count/rate metrics. A history steadier than this (QPS 1000 +/- 5)
+# is too thin to score against: without it a +5% move reads as z~10,
+# critical. Bounded-ratio metrics are left out for the reason given above.
+_REL_STDDEV_FLOOR = 0.05
+_BOUNDED_RATIO_METRICS = {"buffer_pool_hit_ratio", "cpu_utilization", "memory_utilization"}
 
 
 def compute_baseline(
@@ -544,17 +550,21 @@ def compute_baseline(
             stddev = float(brow["stddev"] or 0)
 
             # Variance floor (P1c-3): flat/near-flat history would make a raw
-            # z-score explode on a near-zero denominator, so floor the stddev.
+            # z-score explode on a near-zero denominator, so floor the stddev
+            # to the larger of the absolute floor and 5% of the mean.
             # INTEGER count metrics (those with a _MIN_ABS_DELTA entry) also
             # require a material absolute move — a 1->3 threads blip is noise.
-            # Bounded-ratio metrics (hit_ratio, cpu, memory) use the stddev
-            # floor ALONE: a mean*0.5 absolute move is impossible on a 0-1
-            # scale and would suppress a catastrophic 0.999->0.95 drop.
-            if stddev == 0 or stddev < max(mean * 0.05, _MIN_STDDEV.get(metric_name, 1.0)):
+            # Bounded-ratio metrics (hit_ratio, cpu, memory) use the absolute
+            # stddev floor ALONE: 5% of a 0.999 hit ratio is 0.05, which
+            # would hide a catastrophic 0.999->0.95 drop.
+            floor = _MIN_STDDEV.get(metric_name, 1.0)
+            if metric_name not in _BOUNDED_RATIO_METRICS:
+                floor = max(floor, abs(mean) * _REL_STDDEV_FLOOR)
+            if stddev < floor:
                 abs_delta_floor = _MIN_ABS_DELTA.get(metric_name)
                 if abs_delta_floor is not None and abs(current - mean) < abs_delta_floor:
                     return None
-                stddev = max(stddev, _MIN_STDDEV.get(metric_name, 1.0))
+                stddev = floor
 
             return Baseline(
                 metric=metric_name,

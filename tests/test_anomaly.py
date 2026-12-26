@@ -456,3 +456,74 @@ class TestCustomBaselineIncidentExclusion:
             f"hour-buckets (~2.0); a broken exclusion pulls it toward the "
             f"inflated incident buckets (mean would be ~11.0)"
         )
+
+
+class TestRelativeStddevFloor:
+    """A flat, high-volume metric must not score a small relative move as
+    critical. compute_baseline treats a stddev under 5% of the mean as too
+    thin to trust, but used to floor it only to the absolute _MIN_STDDEV
+    (1 qps, 5 connections), so QPS steady at 1000 +/- 5 scored a +5% move
+    as a critical z~10 anomaly -- and every anomaly opens an incident."""
+
+    def _seed(self, tmp_path, test_config, qps_now, conns_now):
+        db_path = tmp_path / "rel_floor.db"
+        test_config["monitoring_db"]["path"] = str(db_path)
+        config_module._config = test_config
+        conn = sqlite3.connect(str(db_path))
+        conn.executescript(SCHEMA_SQL_PATH.read_text())
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        def fmt(dt):
+            return dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+        # QPS uses the same-weekday +/-1h baseline: whole-week offsets keep
+        # weekday and hour aligned with 'now'. 1000 +/- 5 (sd ~5, 0.5%).
+        i = 0
+        for days_ago in (7, 14, 21):
+            for minutes in range(-50, 51, 10):
+                conn.execute(
+                    "INSERT INTO global_status_snapshots "
+                    "(snapshot_time, variable_name, raw_value, per_second) "
+                    "VALUES (?, 'Queries', 0, ?)",
+                    (fmt(now - timedelta(days=days_ago, minutes=minutes)),
+                     995 if i % 2 else 1005),
+                )
+                i += 1
+        # Threads_connected uses the rolling 24h baseline: 200 +/- 2.
+        for k in range(6, 139):
+            conn.execute(
+                "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) "
+                "VALUES (?, 'Threads_connected', ?)",
+                (fmt(now - timedelta(minutes=10 * k)), 198 if k % 2 else 202),
+            )
+        cur = fmt(now - timedelta(seconds=30))
+        conn.execute(
+            "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value, per_second) "
+            "VALUES (?, 'Queries', 0, ?)", (cur, qps_now))
+        conn.execute(
+            "INSERT INTO global_status_snapshots (snapshot_time, variable_name, raw_value) "
+            "VALUES (?, 'Threads_connected', ?)", (cur, conns_now))
+        conn.commit()
+        conn.close()
+        reset_connections()
+
+    def _by_metric(self):
+        from alerting.anomaly import detect_anomalies
+        return {a.metric: a for a in detect_anomalies()}
+
+    def test_five_percent_qps_rise_is_not_an_anomaly(self, tmp_path, test_config):
+        self._seed(tmp_path, test_config, qps_now=1051, conns_now=200)
+        found = self._by_metric()
+        assert "qps" not in found, f"+5% QPS on a flat 1000 qps baseline scored {found.get('qps')}"
+
+    def test_twelve_percent_connection_rise_is_not_critical(self, tmp_path, test_config):
+        self._seed(tmp_path, test_config, qps_now=1000, conns_now=225)
+        found = self._by_metric()
+        a = found.get("threads_connected")
+        assert a is None or a.severity != "critical", f"200 -> 225 connections scored {a}"
+
+    def test_large_moves_still_detected(self, tmp_path, test_config):
+        self._seed(tmp_path, test_config, qps_now=1300, conns_now=260)
+        found = self._by_metric()
+        assert found["qps"].severity == "critical"
+        assert found["threads_connected"].severity == "critical"
