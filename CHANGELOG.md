@@ -10,6 +10,19 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Patched the fixable HIGH/CRITICAL CVEs published since 0.2.1: `PyJWT` →
   2.14.0, `anyio` → 4.14.2, `certifi` → 2026.10.18, `mcp` → 1.30.0, `pyasn1` →
   0.6.5, `urllib3` → 2.8.0. The image now also installs Debian security updates.
+- Connections to the monitored MySQL run one statement per call, and SQL sent
+  there for EXPLAIN (agent tools and auto-EXPLAIN) is rejected if it holds a
+  second statement.
+- An unset `${...}` secret is never used as the secret: a webhook provider
+  without a real secret refuses requests (503), and the MCP HTTP server refuses
+  to start off loopback without a real `SEEQL_MCP_TOKEN`.
+- The incident and investigation widgets are rendered and escaped on the
+  server, and the To-Do "ADD PK" copy button no longer puts table names into
+  inline script.
+- SQL comment text and unquoted email addresses are redacted before statement
+  text reaches the LLM or MCP clients.
+- `mcp.allowed_servers` is enforced on the server a call actually reads, for
+  every MCP tool and resource.
 
 ### Fixed
 - Retention is safe on a large backlog: deletes run in committed batches
@@ -33,6 +46,56 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `config/settings.yaml` had per-table retention keys directly under
   `retention:`, where nothing reads them. They are removed; retention now logs
   any such key and points to `retention.overrides`.
+
+- A lost MySQL connection (restart, failover, KILL) no longer uses up a pool
+  slot for good; before, one restart could stop all collection until SeeQL
+  itself restarted. Collectors retry "pool exhausted" and "connection not
+  available".
+- Monitoring sessions give up after 5 s on a metadata lock and 10 s on a
+  SELECT and use 30 s socket timeouts (configurable under `production_db:`),
+  so EXPLAIN queued behind a pending ALTER no longer stalls the medium loop.
+- Dashboard pages no longer fail or queue when several requests read at once:
+  each request thread has its own SQLite reader (4 MB cache each).
+- Query stats for a time window (Queries page, top-queries API, query detail,
+  frequency, To-Do lists, recent executions in regressions) count only what
+  happened inside the window instead of adding up lifetime counters.
+- Replay and the webhook investigator's Phase 2 reach the LLM again (a merge
+  had dropped `run_llm_analysis`'s `system_prompt` parameter); replay
+  timelines are sampled per category with exact counts.
+- Incident LLM analyses and Slack posts no longer repeat for a long or
+  flapping condition: continuations of a recent window are not re-analysed,
+  and analyses are capped per server by `agent.incident_analysis_cooldown_minutes`
+  (default 60).
+- Anomaly detection: late events no longer join a window that started after
+  them; small relative moves on steady high-volume metrics no longer score as
+  critical; `lock_frequency` compares like with like (5-minute buckets) and can
+  fire; a current value older than two medium-loop cycles is not scored.
+- Alert rules (when alerting is enabled): each DDL change alerts once instead
+  of about 77 times; a rule's cooldown starts even when no channel delivered,
+  and failed deliveries are retried with backoff; rules run on the loop that
+  collects their data, and the anomaly rule reuses the pipeline's baselines.
+- Retention first runs `retention.start_delay_seconds` (default 300) after
+  start, then daily, instead of 24 h after every restart; runs never overlap.
+- The `max_size_mb` guard trims history to about 90% of the cap, about a day
+  at a time, instead of halving retention (90→45→22…); the effective retention
+  is logged and shown in `/health`.
+- Retention delete batches shrink when one holds the writer lock over 0.5 s,
+  so collectors no longer wait seconds behind a purge.
+- Incident windows kept for a year keep their anomaly events and linked
+  analysis.
+- The GCP slow-log collector stores each entry once, at its own timestamp, no
+  longer drops entries above 100 per cycle, and catches up after a late run.
+- `ddl_changes.old_ddl` holds the previous CREATE TABLE, so the "dropped index
+  caused the regression" check can fire.
+- MCP: every tool response is capped at `mcp.max_response_bytes` (default
+  64 KB); `seeql_replay_window` accepts at most 24 h; DDL lists show index names
+  instead of full DDL; `seeql_get_index_stats` and `seeql_get_table_status`
+  work again; stdio mode logs to stderr so stdout carries only JSON-RPC.
+- Agent: `get_query_history` leads with a summary and the latest EXPLAIN and
+  keeps the newest points when cut; the state report lists at most 50 DDL
+  changes.
+- Metrics APIs: custom ranges are validated (UTC, at most 30 days),
+  `bucket=5m` is real, and buffer-pool pages are summed across instances.
 
 ### Changed
 - `/api/v1/schemas` lists schemas and tables from the latest snapshots only.
