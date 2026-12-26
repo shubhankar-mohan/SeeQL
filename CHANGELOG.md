@@ -43,6 +43,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   investigation cap, and is refused while `investigator.enabled` is false.
 
 ### Fixed
+- The To-Do page's tables-without-a-primary-key list looks for each table's
+  stored CREATE TABLE only in the 8 days before its newest row. It used to read
+  back through the table's whole history when no recent copy existed, as on a
+  database upgraded from an older build, so the page grew slower with history.
+- The "Detected N new incident(s)" and "Resolved N incident(s)" log lines list
+  at most 20 ids and a count of the rest.
 - Retention is safe on a large backlog: deletes run in committed batches
   (`retention.batch_rows`, default 10,000) so collectors keep writing, and
   `VACUUM` is gone. Freed pages are reused, so the file stops growing but does
