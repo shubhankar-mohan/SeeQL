@@ -335,6 +335,17 @@ def _run_medium():
     _update_prom_metrics()
 
 
+def _id_list(ids, limit: int = 20) -> str:
+    """Incident ids for a log line: all of them when few, else the first
+    `limit` and a count. The first cycle after an upgrade can resolve
+    thousands of windows an older build left open."""
+    ids = list(ids)
+    if len(ids) <= limit:
+        return str(ids)
+    shown = ", ".join(str(i) for i in ids[:limit])
+    return f"[{shown}, ... and {len(ids) - limit} more]"
+
+
 def _run_anomaly_pipeline(server_id: str):
     """Detect anomalies, persist them, and group them into incident windows.
 
@@ -369,7 +380,7 @@ def _run_anomaly_pipeline(server_id: str):
         if new_incident_ids:
             logger.info(
                 f"Detected {len(new_incident_ids)} new incident(s) on {server_id}: "
-                f"{new_incident_ids}"
+                f"{_id_list(new_incident_ids)}"
             )
             _trigger_incident_analyses(server_id, new_incident_ids)
     except Exception as e:
@@ -379,7 +390,7 @@ def _run_anomaly_pipeline(server_id: str):
         from alerting.incidents import resolve_returned_to_baseline
         resolved = resolve_returned_to_baseline(server_id)
         if resolved:
-            logger.info(f"Resolved {len(resolved)} incident(s) on {server_id}: {resolved}")
+            logger.info(f"Resolved {len(resolved)} incident(s) on {server_id}: {_id_list(resolved)}")
     except Exception as e:
         logger.debug(f"Incident baseline-resolution sweep failed for {server_id}: {e}")
 
