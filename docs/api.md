@@ -100,7 +100,9 @@ Most query endpoints accept:
 
 `/api/v1/queries/top` and `/dashboard/queries` keep the result for a
 window of 7 days or more for 60 seconds (per parameter set and server), so
-repeated views of a long window do not re-read every snapshot in it.
+repeated views of a long window do not re-read every snapshot in it. The
+regression check (a 7-day read) behind `/api/v1/queries/regressions`, the
+Queries page flags and the To-Do list is kept the same way.
 
 The `/api/v1/metrics/*` series return about 500 points each, whatever the
 window: a window with more snapshots is cut into 500 equal time buckets.

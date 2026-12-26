@@ -141,3 +141,40 @@ def test_queries_page_cache_is_per_server(client, db):
     assert "SELECT old_a" in _page(client, "range=7d&server=srv-a")
     page_b = _page(client, "range=7d&server=srv-b")
     assert "SELECT old_b" in page_b and "SELECT old_a" not in page_b
+
+
+def _regress(conn, server):
+    """Baseline at 10 ms over the past week, the last hour at 100 ms."""
+    execs, total = 1000, 10.0
+    for m, per in ((3 * 1440, 0.01), (2 * 1440, 0.01), (40, 0.1), (10, 0.1)):
+        execs, total = execs + 100, total + 100 * per
+        conn.execute(
+            "INSERT INTO query_digest_snapshots (snapshot_time, server_id, digest, digest_text, "
+            "schema_name, exec_count, total_time_sec, avg_time_sec, last_seen) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (_ts(m), server, "slow", "SELECT slow", "shop", execs, total, total / execs, _ts(m)))
+    conn.commit()
+
+
+def test_regression_reads_are_kept_for_the_ttl(client, db, clock):
+    """The regression check always reads a 7-day window: the regressions
+    API, the Queries page flags and the To-Do list keep it for the TTL."""
+    assert client.get("/api/v1/queries/regressions?server=srv-a").json() == []
+    assert "query regression" not in _page(client, "range=24h&server=srv-a")
+    assert "x regression:" not in client.get("/dashboard/todo?server=srv-a").text
+    _regress(db, "srv-a")
+    clock.t += 59
+    assert client.get("/api/v1/queries/regressions?server=srv-a").json() == []
+    assert "query regression" not in _page(client, "range=24h&server=srv-a")
+    assert "x regression:" not in client.get("/dashboard/todo?server=srv-a").text
+    # Per server and threshold.
+    _regress(db, "srv-b")
+    assert [r["digest"] for r in client.get("/api/v1/queries/regressions?server=srv-b").json()] \
+        == ["slow"]
+    assert [r["digest"] for r in client.get(
+        "/api/v1/queries/regressions?server=srv-a&threshold=2").json()] == ["slow"]
+    clock.t += 2
+    assert [r["digest"] for r in client.get("/api/v1/queries/regressions?server=srv-a").json()] \
+        == ["slow"]
+    assert "1 query regression detected" in _page(client, "range=24h&server=srv-a")
+    assert "x regression:" in client.get("/dashboard/todo?server=srv-a").text

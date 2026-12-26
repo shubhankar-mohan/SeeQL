@@ -5,7 +5,8 @@ import logging
 from fastapi import APIRouter, Request, Query as QueryParam
 from fastapi.responses import HTMLResponse
 from api.query_helpers import (
-    cached_window_read, query_rows, query_single, resolve_server_id, get_all_servers_for_ui,
+    cached_read, cached_window_read, query_rows, query_single, resolve_server_id,
+    get_all_servers_for_ui,
     has_query_data,
 )
 from api.digest_window import (
@@ -221,11 +222,12 @@ def _queries_page_data(start: str, end: str, sid: str, sort_col: str, pg: int) -
         ORDER BY a.{sort_col} DESC, a.digest
     """, {"start": start, "end": end, "sid": sid, "limit": PAGE_SIZE, "offset": offset})
 
-    # Last hour vs the week before, from counter increases (api/digest_window.py).
-    regressions = query_rows(f"""
+    # Last hour vs the week before, from counter increases (api/digest_window.py);
+    # a 7-day read, kept for a minute (api/query_helpers.py).
+    regressions = cached_read("queries_page_regressions", {"sid": sid}, lambda: query_rows(f"""
         SELECT digest FROM ({regressions_sql(
             "AND server_id = :sid", min_factor="3.0", min_recent_avg="0.01", limit=None)})
-    """, {"sid": sid})
+    """, {"sid": sid}))
     regression_digests = {r["digest"] for r in regressions}
     return {"queries": queries, "regression_digests": regression_digests, "pg": pg,
             "total_pages": total_pages, "total_count": total_count}
@@ -459,13 +461,14 @@ def dashboard_todo(request: Request, server: str = None):
     diagnostic_items = []
 
     # Query regressions with frequency: last hour vs the week before, from
-    # counter increases (api/digest_window.py).
-    regressions = query_rows(f"""
+    # counter increases (api/digest_window.py); a 7-day read, kept for a
+    # minute (api/query_helpers.py).
+    regressions = cached_read("todo_regressions", p, lambda: query_rows(f"""
         SELECT digest, SUBSTR(digest_text, 1, 150) as digest_text,
                recent_avg, baseline_avg, recent_execs, regression_factor as factor
         FROM ({regressions_sql(
             "AND server_id = :sid", min_factor="3.0", min_recent_avg="0.01", limit=10)})
-    """, p)
+    """, p))
     reg_rem = get_remediation("query_regression")
     for reg in regressions:
         diagnostic_items.append({

@@ -7,7 +7,8 @@ from datetime import datetime
 from fastapi import APIRouter, Query as QueryParam
 from api.digest_window import increases, latest_in_window, regressions, window_totals
 from api.query_helpers import (
-    cached_window_read, parse_time_range, query_rows, query_single, resolve_server_id,
+    cached_read, cached_window_read, parse_time_range, query_rows, query_single,
+    resolve_server_id,
 )
 
 logger = logging.getLogger(__name__)
@@ -146,7 +147,9 @@ def query_regressions(
         SELECT digest, digest_text, recent_avg, baseline_avg, regression_factor, recent_execs
         FROM ({regressions("AND server_id = ?", min_factor="?", min_recent_avg="0.01")})
     """
-    return query_rows(sql, (server, threshold))
+    # A 7-day read, kept for a minute (api/query_helpers.py).
+    return cached_read("query_regressions", {"server": server, "threshold": threshold},
+                       lambda: query_rows(sql, (server, threshold)))
 
 
 # ---------------------------------------------------------------------------

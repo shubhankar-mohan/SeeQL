@@ -109,9 +109,9 @@ def parse_time_range(
 
 
 # Results of reads over a window of LONG_WINDOW or more (the Queries page and
-# /api/v1/queries/top at 7d/30d aggregate every snapshot in it, the slowest
-# reads the dashboard makes) are kept for CACHE_TTL seconds: two views a
-# minute apart show the same numbers. Keyed by the caller's name, every
+# /api/v1/queries/top at 7d/30d, and the regression check's 7-day baseline,
+# aggregate every snapshot in it: the slowest reads the dashboard makes) are
+# kept for CACHE_TTL seconds: two views a minute apart show the same numbers. Keyed by the caller's name, every
 # parameter (the preset or custom bounds, not the now-relative start/end)
 # and the monitoring DB; one thread computes a missing entry while others
 # asking for it wait, so a burst of requests runs the read once.
@@ -130,6 +130,13 @@ def cached_window_read(name: str, start: str, end: str, params: dict, compute):
     input of compute() other than start/end (range or from/to, server, ...)."""
     if datetime.fromisoformat(end) - datetime.fromisoformat(start) < LONG_WINDOW:
         return compute()
+    return cached_read(name, params, compute)
+
+
+def cached_read(name: str, params: dict, compute):
+    """compute(), or its result from the last CACHE_TTL seconds, for a read
+    whose window is always LONG_WINDOW or more. `params` as for
+    cached_window_read."""
     key = (name, str(Path(get_mon_db_config()["path"])), _generation,
            tuple(sorted(params.items())))
     with _cache_guard:
