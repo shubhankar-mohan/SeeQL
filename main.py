@@ -27,8 +27,13 @@ from pathlib import Path
 from config import get_config
 
 
-def setup_logging():
-    """Configure logging with console + rotating file output."""
+def setup_logging(console_stream=None):
+    """Configure logging with console + rotating file output.
+
+    The console handler writes to stdout unless `console_stream` says
+    otherwise. `seeql mcp` over stdio passes sys.stderr: there stdout is the
+    JSON-RPC channel, and a log line on it is a protocol error for the client.
+    """
     config = get_config()
     log_config = config.get("logging", {})
     level = getattr(logging, log_config.get("level", "INFO").upper(), logging.INFO)
@@ -51,7 +56,7 @@ def setup_logging():
         datefmt="%Y-%m-%d %H:%M:%S",
     )
 
-    console = logging.StreamHandler(sys.stdout)
+    console = logging.StreamHandler(console_stream or sys.stdout)
     console.setFormatter(formatter)
 
     file_handler = logging.handlers.RotatingFileHandler(
@@ -718,7 +723,8 @@ def _main_inner():
     # Set it before anything calls get_config().
     if getattr(args, "config", None):
         os.environ["SEEQL_CONFIG"] = args.config
-    setup_logging()
+    stdio_mcp = args.cmd == "mcp" and not getattr(args, "http", False)
+    setup_logging(console_stream=sys.stderr if stdio_mcp else None)
 
     # Legacy flags win if set (with a one-liner deprecation warning)
     legacy = args.check or args.init_db or args.once or args.api or args.api_only
