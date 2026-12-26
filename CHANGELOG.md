@@ -23,6 +23,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   text reaches the LLM or MCP clients.
 - `mcp.allowed_servers` is enforced on the server a call actually reads, for
   every MCP tool and resource.
+- Browsers can no longer be used for cross-site writes: a state-changing
+  request whose `Origin`/`Referer` names another site is refused (403), with or
+  without a token. Optional `api.trusted_origins` for proxies.
+- `api.protect_reads` now covers the dashboard, `/data/*` and the API docs;
+  browsers sign in once at `/login` (HttpOnly, SameSite=Strict cookie).
+- Dashboard pages mask literal values in the SQL they show (lock waits,
+  transactions, slow log, samples, EXPLAIN conditions); set
+  `dashboard.show_sql_literals: true` to see them as captured. Query digests
+  reach chart scripts as JSON literals.
+- Names, query text and alert fields can no longer add lines to LLM prompts,
+  and every data section of a prompt is fenced as untrusted data.
+- `search_slow_log` / `seeql_search_slow_log` match the keyword against the
+  redacted SQL, so they cannot reveal whether a literal value was logged.
+- MySQL error text returned to the LLM and to MCP clients is redacted like SQL
+  (errors that quote only names, such as an unknown column, keep the names).
+- Inbound webhook alerts must name a monitored server (422 otherwise).
+  `seeql_trigger_investigation` applies the same check and the per-server
+  investigation cap, and is refused while `investigator.enabled` is false.
 
 ### Fixed
 - Retention is safe on a large backlog: deletes run in committed batches
@@ -96,6 +114,48 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   changes.
 - Metrics APIs: custom ranges are validated (UTC, at most 30 days),
   `bucket=5m` is real, and buffer-pool pages are summed across instances.
+- Slow loop: schema and index snapshots are stored when they change, or every
+  `slow_loop.snapshot_heartbeat_hours` (6 h), instead of in full every 30
+  minutes: about 40 MB/day becomes about 4 MB/day at 1000 tables. Dropped
+  tables leave the dashboard and API lists.
+- Slow loop: above `max_tables_per_cycle`, every table is checked round-robin
+  within ceil(N/cap) cycles (the position survives restarts). Before, the same
+  N tables were checked every cycle and DDL on the rest was never seen.
+- Collectors: once a server cannot be reached, its other MySQL collectors are
+  skipped for that cycle, and a loop waits at most 90% of its interval for a
+  slow or hung server, so one dead server no longer delays the others.
+- `seeql run --once` runs retention when the last successful run is more than
+  24 h old.
+- The WAL is rewound once it passes `monitoring_db.wal_max_mb` (64), so
+  readers that overlap back to back no longer make it grow without bound.
+- `seeql serve` waits for running collections before its final flush.
+- Query regressions (dashboard, API, To-Do list, agent, `query_regression`
+  alert) compare the last hour's average with the previous week's, each from
+  the counters' increases. Lifetime averages hid slowdowns of queries with a
+  long history.
+- Every dashboard page and partial shows only the selected server's data
+  (`?server=`, default server otherwise).
+- Anomaly baselines keep incident-time samples when incidents cover more than
+  half the baseline window, so frequent incidents no longer narrow the
+  baseline to the quiet minority; the 28-day fallback follows the same rule.
+- The same-hour anomaly baseline reads only the matching hours through the
+  index instead of 28 days per metric, and around midnight its band uses the
+  neighbouring hour of the adjacent day.
+- Incident Slack posts and investigation findings are sent only while
+  `alerting.enabled` is on. Investigations that reach Phase 3 send their
+  findings when sampling ends, once.
+- Investigations started without a scheduler (`serve --no-scheduler`, the MCP
+  server, `investigations trigger`) complete after Phase 2 instead of holding
+  one of the server's slots for good; an abort during Phase 2 or 3 sticks; on
+  startup, investigations that were in Phase 3 are closed whatever their age.
+- `webhooks.rate_limit_per_minute` and `ip_rate_limit_per_minute`: 0 turns the
+  limit off; missing, negative or non-numeric values use the default.
+- `investigator.enabled: false` now stops webhook investigations
+  (`POST /webhooks/*` answers 503).
+- Agent: the tool output one analysis can collect is capped
+  (`agent.tool_result_budget_chars`, default 100000); then the model is asked
+  to conclude. `get_table_schema` finds the stored CREATE TABLE behind
+  heartbeat rows instead of querying MySQL.
 
 ### Changed
 - `/api/v1/schemas` lists schemas and tables from the latest snapshots only.
@@ -109,6 +169,20 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The anomaly baseline's bootstrap fallback reads at most 28 days.
 - A phase-3 high-CPU check ignores CPU readings older than 15 minutes.
 - `alerting.incident_max_duration_minutes` is capped at 1440.
+- `/api/v1/metrics/*` return about 500 points per series for any range (QPS
+  averaged, thread counts at their peak, counters at their last value).
+- `/api/v1/queries/{digest}/trend` returns per-interval averages.
+- The Queries page and `/api/v1/queries/top` keep 7- and 30-day results, and
+  the dashboard's regression check, for 60 seconds.
+- Claude requests (Anthropic API and Vertex) mark the tool definitions, system
+  prompt and newest message for prompt caching.
+- Removed the never-read settings `investigator.queue_depth`,
+  `phase1_timeout_seconds`, `phase2_timeout_seconds`,
+  `load_guard_cpu_threshold` and `webhooks.callback_enabled`; a config that
+  still sets one logs a warning.
+- The shipped webhook `default_server_id` is empty: an alert that names no
+  server goes to the primary server.
+- Docs: the webhook rate limits are per process.
 
 ## [0.2.1] — 2026-09-04
 
