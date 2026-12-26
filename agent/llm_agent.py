@@ -143,7 +143,8 @@ def build_system_prompt(server_id: str | None = None) -> str:
         else "a MySQL server (managed or self-hosted)"
     )
 
-    return SYSTEM_PROMPT.format(mysql_version=version, platform=platform)
+    # The version string comes from the monitored server: keep it on one line.
+    return SYSTEM_PROMPT.format(mysql_version=one_line(version, 80), platform=platform)
 
 
 def run_analysis(analysis_type: str = "routine", trigger_type: str | None = None,
