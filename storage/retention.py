@@ -126,6 +126,11 @@ _MAX_GUARD_PASSES = 10
 # Outcome of the last run in this process; see retention_status().
 _status: dict = {}
 
+# seeql_state key holding when the last run that had no failed table ended
+# (UTC, ISO). `seeql run --once` runs retention when it is a day old.
+LAST_SUCCESS_KEY = "retention.last_success"
+ONCE_INTERVAL = timedelta(hours=24)
+
 
 def _override_days(table: str) -> int | None:
     """A table's own retention in days, or None if it follows the default."""
@@ -497,12 +502,30 @@ def _run_retention_cleanup(now: datetime | None) -> dict[str, int]:
     within_limit, shortened = (
         _size_guard(now, results, sizers) if _get_db_path().exists() else (True, None))
     total_deleted = sum(n for n in results.values() if n > 0)
+    if not any(n < 0 for n in results.values()):
+        from storage.state import set_state
+        set_state(LAST_SUCCESS_KEY, datetime.now(timezone.utc).replace(tzinfo=None).isoformat())
     if total_deleted:
         _truncate_wal()
 
     logger.info(f"Retention cleanup complete: {total_deleted} total rows deleted")
     _record_status(now, retention_days, shortened, within_limit)
     return results
+
+
+def retention_due(now: datetime | None = None) -> bool:
+    """Whether the last successful retention run is over a day old (or there
+    was none). For `seeql run --once`, which has no scheduler to run it."""
+    from storage.state import get_state
+
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    last = get_state(LAST_SUCCESS_KEY)
+    if not last:
+        return True
+    try:
+        return now - datetime.fromisoformat(last) >= ONCE_INTERVAL
+    except ValueError:
+        return True
 
 
 def _record_status(now: datetime, configured: float, shortened: float | None,

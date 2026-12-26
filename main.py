@@ -172,6 +172,18 @@ def cmd_once():
     for name, ok in results.items():
         print(f"  {name}: {'✓' if ok else '✗'}")
 
+    # No scheduler here: run retention when the last successful run (by any
+    # process using this monitoring DB) is a day old.
+    from storage.retention import retention_due, run_retention_cleanup
+    print("\n--- Retention ---")
+    if retention_due():
+        results = run_retention_cleanup()
+        failed = [t for t, n in results.items() if n < 0]
+        deleted = sum(n for n in results.values() if n > 0)
+        print(f"  deleted {deleted} rows" + (f"; failed: {', '.join(failed)}" if failed else ""))
+    else:
+        print("  ran less than a day ago, skipped")
+
     print("\nDone.")
 
 

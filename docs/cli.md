@@ -97,6 +97,12 @@ Run exactly one cycle of all loops and exit. Useful for cron-driven
 deployments, test environments, or troubleshooting ("does anything
 collect?").
 
+It also runs retention when the last successful retention run is more than
+24 h old. That time is kept in the monitoring DB (`seeql_state`), so a
+`--once` every few minutes from cron cleans up once a day; a run by
+`seeql run` / `serve` counts too. A run where a table's cleanup failed is
+not recorded, so the next `--once` tries again.
+
 ---
 
 ## `seeql serve`

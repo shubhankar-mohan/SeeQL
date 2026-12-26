@@ -185,7 +185,9 @@ Global default + per-table overrides.
 
 The job runs `start_delay_seconds` (default 300) after the process starts,
 then every `intervals.retention_loop`, so a restart does not postpone it by
-a day. Only one run is in progress at a time.
+a day. Only one run is in progress at a time. `seeql run --once` has no
+scheduler; it runs retention itself when the last successful run is more
+than 24 h old.
 
 ```yaml
 retention:
