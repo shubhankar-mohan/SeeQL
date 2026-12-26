@@ -193,8 +193,10 @@ run removes about one day and the history kept holds steady. It never keeps
 less than 1 day or more than `days`, and does not shorten tables with their own
 retention (`overrides`, or built-in ones such as `incident_windows`). Each run
 logs the result, e.g. `Retention: effective retention 24.6d (configured 90d,
-shortened to fit max_size_mb)`. For the full `days` of history, set
-`max_size_mb` above what that much history needs.
+shortened to fit max_size_mb)`, and `GET /health` shows the last run under
+`retention` (under `seeql serve`, where the scheduler shares the process).
+For the full `days` of history, set `max_size_mb` above what that much
+history needs.
 
 **The file does not shrink.** Retention never runs `VACUUM`: on a multi-GB
 file it needs as much free disk again and locks out every writer for minutes.

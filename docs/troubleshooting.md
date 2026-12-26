@@ -159,7 +159,8 @@ production_db:
 ### Symptom: `data/mysql_monitor.db` keeps growing past 5 GB
 
 **Retention not running:** check `logs/dba_agent.log` for the daily
-retention job. It should log "Retention cleanup complete" once per
+retention job. It should log "Retention cleanup complete" about five
+minutes after each start (`retention.start_delay_seconds`), then once per
 day.
 
 **The file doesn't shrink after cleanup:** expected. Retention deletes
