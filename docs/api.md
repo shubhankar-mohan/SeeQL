@@ -113,7 +113,12 @@ budgeted LLM tool calls, then continuous sampling with a load guard.
 Sampling (Phase 3) runs on the scheduler; a server started with
 `--no-scheduler` completes its investigations after Phase 2. Each server
 runs at most `investigator.max_concurrent_per_server` investigations at a
-time (`429` beyond that).
+time (`429` beyond that). Phase 2 is bounded by `phase2_max_tool_rounds`
+and its tool caps, Phase 3 by `phase3_max_duration_seconds`.
+`investigator.queue_depth`, `phase1_timeout_seconds`,
+`phase2_timeout_seconds`, `load_guard_cpu_threshold` and
+`webhooks.callback_enabled` were never used and are no longer in
+`settings.yaml`; a config that still sets one logs a warning.
 
 | Method | Path | Description |
 |--------|------|-------------|

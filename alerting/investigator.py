@@ -64,6 +64,43 @@ def _inv_config() -> dict:
         return {}
 
 
+# Keys settings.yaml once shipped that nothing ever read. Rather than
+# pretend to honour them (a hard timeout can't stop a running thread or an
+# HTTP call already in flight, and there is no queue to bound: an alert
+# over max_concurrent_per_server gets 429), they are gone from
+# settings.yaml, and a config that still sets one is told so.
+_IGNORED_KEYS = {
+    "investigator": {
+        "queue_depth": "there is no queue; alerts over max_concurrent_per_server get 429",
+        "phase1_timeout_seconds": "Phase 1 is a few local SQLite reads",
+        "phase2_timeout_seconds": "Phase 2 is bounded by phase2_max_tool_rounds and the "
+                                  "tool caps",
+        "load_guard_cpu_threshold": "the load guard uses "
+                                    "load_guard_threads_running_threshold",
+    },
+    "webhooks": {
+        "callback_enabled": "findings go to the alerting channels, not to a callback URL",
+    },
+}
+_warned_ignored_keys: set[str] = set()
+
+
+def warn_ignored_config() -> None:
+    """Log once per process for each ignored key the config still sets."""
+    try:
+        from config import get_config
+        config = get_config()
+    except Exception:
+        return
+    for section, keys in _IGNORED_KEYS.items():
+        present = config.get(section) or {}
+        for key, why in keys.items():
+            name = f"{section}.{key}"
+            if key in present and name not in _warned_ignored_keys:
+                _warned_ignored_keys.add(name)
+                logger.warning(f"{name} is ignored ({why}); remove it from your config")
+
+
 # ---------------------------------------------------------------------------
 # Public entry
 # ---------------------------------------------------------------------------
@@ -74,6 +111,7 @@ def run_investigation(investigation_id: int) -> dict:
     row id. Returns a dict summary — primarily for tests; the real output
     is the mutated rows in `investigations` / `investigation_findings`.
     """
+    warn_ignored_config()
     inv = _load_investigation(investigation_id)
     if inv is None:
         logger.warning(f"run_investigation({investigation_id}): not found")

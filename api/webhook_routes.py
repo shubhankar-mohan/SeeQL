@@ -297,6 +297,8 @@ async def receive_webhook(provider: str, request: Request) -> dict:
     cfg = _webhook_cfg()
     if not cfg.get("enabled", False):
         raise HTTPException(status_code=404, detail="webhooks disabled")
+    from alerting.investigator import warn_ignored_config
+    warn_ignored_config()
 
     prov_cfg = _provider_cfg(provider)
     if not prov_cfg.get("enabled", False):

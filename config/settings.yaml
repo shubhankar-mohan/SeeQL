@@ -222,7 +222,6 @@ webhooks:
   trust_proxy: false                  # If behind a proxy/LB, set true to read the
                                       # client IP from X-Forwarded-For (otherwise
                                       # every request shares the proxy's IP bucket)
-  callback_enabled: false             # POST findings back to alert.callback_url
   providers:                          # A provider whose secret env var is unset
                                       # refuses every request (503)
     generic:
@@ -261,10 +260,7 @@ webhooks:
 # --- Root-cause Investigator (3-phase orchestrator invoked by webhooks) ---
 investigator:
   enabled: true
-  max_concurrent_per_server: 2
-  queue_depth: 4
-  phase1_timeout_seconds: 10
-  phase2_timeout_seconds: 120
+  max_concurrent_per_server: 2        # Open investigations per server; more get 429
   phase2_max_tool_rounds: 8
   phase2_live_tool_cap: 10            # live-MySQL tool calls allowed in Phase 2
   phase2_explain_cap: 2               # expensive explain_query calls
@@ -272,7 +268,6 @@ investigator:
   phase3_max_duration_seconds: 480    # 8 min hard cap
   query_budget_per_minute: 20         # rolling window budget
   load_guard_threads_running_threshold: 40
-  load_guard_cpu_threshold: 0.90
   load_guard_pause_seconds: 60
   clearance:
     lock_waits: 1
